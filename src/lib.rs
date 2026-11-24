@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Directories where `docker` commonly lives but which GUI apps launched from
 /// Finder/Dock/Spotlight don't inherit (they get a minimal system PATH, not
@@ -233,6 +233,22 @@ pub const TARGETS: &[Target] = &[
         clear_contents: false,
     },
     Target {
+        // GitHub CLI: downloaded Actions run logs (`gh run view --log`) and
+        // its HTTP cache. Re-fetched on demand.
+        id: "gh",
+        category: "dev",
+        desc: "GitHub CLI cache (run logs)",
+        rel: ".cache/gh",
+        clear_contents: false,
+    },
+    Target {
+        id: "swiftpm",
+        category: "dev",
+        desc: "Swift Package Manager cache",
+        rel: "Library/Caches/org.swift.swiftpm",
+        clear_contents: false,
+    },
+    Target {
         id: "gradle",
         category: "dev",
         desc: "Gradle build cache",
@@ -409,11 +425,25 @@ pub const DEFAULT_CLEAN_CATEGORIES: &[&str] = &["system", "macos", "dev", "xcode
 /// `models` is opt-in like `app`: models re-download, but slowly and at GB
 /// scale, so clearing them must be asked for.
 ///
-/// `git` has no `TARGETS` entries — it is a discovery category, handled by
-/// [`find_git_repos`]. It is deliberately absent from
-/// `DEFAULT_CLEAN_CATEGORIES`: scanning repositories at all is a departure from
-/// the "git repos are never scanned" default, so it must be asked for.
-pub const ALL_CATEGORIES: &[&str] = &["system", "macos", "dev", "xcode", "app", "models", "git"];
+/// `logs`, `other`, `git` and `big` have no `TARGETS` entries — they are
+/// discovery categories (see [`DISCOVERY_CATEGORIES`]), handled by
+/// [`find_runaway_logs`], [`find_other_caches`], [`find_git_repos`] and
+/// [`find_big_files_with`]. None is in `DEFAULT_CLEAN_CATEGORIES`: what they
+/// find is not a known cache, so cleaning it must be asked for. `git` and
+/// `big` are not even scanned unless asked: walking repositories and personal
+/// folders is a departure from the default promise.
+pub const ALL_CATEGORIES: &[&str] = &[
+    "system", "macos", "dev", "xcode", "app", "models", "logs", "other", "git", "big",
+];
+
+/// Discovery categories: found by walking the disk rather than listed in
+/// `TARGETS`. `logs` and `other` are cheap and shown in every scan; `git` and
+/// `big` walk repositories and personal folders, so they only run when asked.
+pub const DISCOVERY_CATEGORIES: &[&str] = &["logs", "other", "git", "big"];
+
+/// Categories a bare scan leaves out because they walk places the default
+/// promise says sweepmac does not look (repositories, personal folders).
+pub const OPT_IN_SCAN_CATEGORIES: &[&str] = &["git", "big"];
 
 /// A measured target ready to show or clean.
 pub struct ScanRow {
@@ -1490,7 +1520,7 @@ pub const APP_DATA: &[(&str, &str, &str)] = &[
     (
         "WhatsApp messages + media",
         "Library/Group Containers/group.net.whatsapp.WhatsApp.shared",
-        "WhatsApp → Settings → Storage and Data → Manage Storage",
+        "media only: `sweepmac --whatsapp-media` (your phone keeps its copy)",
     ),
     (
         "Claude desktop VM image",
@@ -2093,6 +2123,918 @@ pub fn human(bytes: u64) -> String {
     } else {
         format!("{size:.1} {}", UNITS[unit])
     }
+}
+
+// --- Beyond the catalogue -------------------------------------------------
+//
+// `TARGETS` names the caches sweepmac knows about. A disk also fills up with
+// things no list can name in advance: a background service whose log grows a
+// gigabyte a day, an app cache nobody has heard of, simulators nobody boots
+// any more, chat media, one forgotten 16 GB screen recording. Everything in
+// this section is found by a bounded walk. It is all opt-in to clean, and
+// nothing here is ever preselected.
+
+/// A log file at least this big counts as runaway. A healthy log that size is
+/// rare; usually a service is stuck repeating one warning.
+pub const RUNAWAY_LOG_MIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// A log changed within this window is still being written to.
+pub const LOG_ACTIVE_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// How many directory levels below each root the log walk descends.
+const LOG_WALK_DEPTH: usize = 5;
+
+/// Home dotdirs the log walk skips outright: package stores, toolchains and VM
+/// disks hold huge numbers of files and no service logs.
+const LOG_SKIP_ROOTS: &[&str] = &[
+    ".Trash",
+    ".git",
+    ".npm",
+    ".nvm",
+    ".rustup",
+    ".cargo",
+    ".gradle",
+    ".m2",
+    ".pub-cache",
+    ".rvm",
+    ".gem",
+    ".colima",
+];
+
+/// Directory names the log walk never enters, at any depth.
+const LOG_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "site-packages",
+    "_cacache",
+    "registry",
+    "toolchains",
+    "_lima",
+    "uv",
+    "Caches",
+    "Cache",
+    "CacheStorage",
+    "Code Cache",
+    "GPUCache",
+    "IndexedDB",
+    "Service Worker",
+    "vm_bundles",
+];
+
+/// A log file big enough to be worth emptying.
+#[derive(Clone, Debug)]
+pub struct LogFile {
+    pub path: PathBuf,
+    /// Display path, shortened to `~/…` under the home directory.
+    pub label: String,
+    /// Allocated size on disk.
+    pub size: u64,
+    /// Modified within [`LOG_ACTIVE_WINDOW`]: a process still writes to it,
+    /// so it will grow back unless its log level or rotation is fixed.
+    pub active: bool,
+}
+
+/// True for names that look like log output: `*.log`, `*.out`, `*.err` and
+/// rotated logs such as `app.log.1`.
+pub fn is_log_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".log")
+        || lower.ends_with(".out")
+        || lower.ends_with(".err")
+        || lower.contains(".log.")
+}
+
+/// Find runaway log files in the home dotdirs and `~/Library/Application
+/// Support`. `~/Library/Logs` is not walked: the `user-logs` target already
+/// clears it wholesale. Read-only.
+pub fn find_runaway_logs() -> Vec<LogFile> {
+    let Ok(home) = home() else {
+        return Vec::new();
+    };
+    find_runaway_logs_in(
+        &log_roots(&home),
+        RUNAWAY_LOG_MIN_BYTES,
+        SystemTime::now(),
+        &Some(home),
+    )
+}
+
+/// The directories [`find_runaway_logs`] walks.
+fn log_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(entries) = fs::read_dir(home) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if ft.is_dir() && name.starts_with('.') && !LOG_SKIP_ROOTS.contains(&name.as_ref()) {
+                roots.push(entry.path());
+            }
+        }
+    }
+    roots.sort();
+    roots.push(home.join("Library/Application Support"));
+    roots
+}
+
+/// [`find_runaway_logs`] over explicit roots, with the size threshold and the
+/// clock passed in so the rules can be tested.
+pub fn find_runaway_logs_in(
+    roots: &[PathBuf],
+    min_bytes: u64,
+    now: SystemTime,
+    home: &Option<PathBuf>,
+) -> Vec<LogFile> {
+    let mut out = Vec::new();
+    for root in roots {
+        walk_logs(root, 0, min_bytes, now, home, &mut out);
+    }
+    out.sort_by_key(|l| std::cmp::Reverse(l.size));
+    out
+}
+
+fn walk_logs(
+    dir: &Path,
+    depth: usize,
+    min_bytes: u64,
+    now: SystemTime,
+    home: &Option<PathBuf>,
+    out: &mut Vec<LogFile>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if ft.is_dir() {
+            if depth + 1 < LOG_WALK_DEPTH && !LOG_SKIP_DIRS.contains(&name.as_ref()) {
+                walk_logs(&entry.path(), depth + 1, min_bytes, now, home, out);
+            }
+            continue;
+        }
+        if !ft.is_file() || !is_log_name(&name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let size = meta.blocks() * 512;
+        if size < min_bytes {
+            continue;
+        }
+        // A modification time in the future can't be aged; call it active.
+        let active = meta
+            .modified()
+            .ok()
+            .map(|m| match now.duration_since(m) {
+                Ok(age) => age <= LOG_ACTIVE_WINDOW,
+                Err(_) => true,
+            })
+            .unwrap_or(false);
+        let path = entry.path();
+        out.push(LogFile {
+            label: short_label(&path, home),
+            path,
+            size,
+            active,
+        });
+    }
+}
+
+/// Empty a log file in place.
+///
+/// Truncated, never deleted: a running service keeps its file open, so a
+/// deleted log would vanish from the folder while its space stays in use
+/// until the service restarts. Truncating frees the space now, and the
+/// service carries on writing to the same file. Refuses symlinks and anything
+/// that isn't a regular file.
+pub fn truncate_log(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    fs::OpenOptions::new().write(true).open(path)?.set_len(0)
+}
+
+/// Unlisted cache folders smaller than this are left out of the report.
+pub const OTHER_CACHE_MIN_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Where unlisted caches are looked for, relative to `$HOME`.
+pub const OTHER_CACHE_ROOTS: &[&str] = &["Library/Caches", ".cache"];
+
+/// A cache folder no [`TARGETS`] entry claims.
+#[derive(Clone, Debug)]
+pub struct OtherCache {
+    pub path: PathBuf,
+    /// Display path, shortened to `~/…`.
+    pub label: String,
+    /// Path relative to `$HOME`, e.g. `Library/Caches/UnityHub`.
+    pub rel: String,
+    pub size: u64,
+}
+
+/// Find cache folders under [`OTHER_CACHE_ROOTS`] that the catalogue doesn't
+/// claim, at least [`OTHER_CACHE_MIN_BYTES`] each. Apple's own `com.apple.*`
+/// caches are left to macOS, and virtualenvs parked there are skipped.
+/// Read-only.
+pub fn find_other_caches() -> Vec<OtherCache> {
+    let Ok(home) = home() else {
+        return Vec::new();
+    };
+    find_other_caches_in(&home, OTHER_CACHE_MIN_BYTES)
+}
+
+/// [`find_other_caches`] under an explicit home, with the threshold passed in.
+pub fn find_other_caches_in(home: &Path, min_bytes: u64) -> Vec<OtherCache> {
+    let claimed: Vec<&str> = TARGETS.iter().map(|t| t.rel).collect();
+    let display_home = Some(home.to_path_buf());
+    let mut out = Vec::new();
+    for root in OTHER_CACHE_ROOTS {
+        collect_unclaimed(home, root, &claimed, 0, min_bytes, &display_home, &mut out);
+    }
+    out.sort_by_key(|c| std::cmp::Reverse(c.size));
+    out
+}
+
+/// List `rel`'s children that no target claims. A child that *contains* a
+/// claimed target (`Library/Caches/Google` holds the `chrome` target) is
+/// opened up one more level instead, so its unclaimed siblings still show.
+fn collect_unclaimed(
+    home: &Path,
+    rel: &str,
+    claimed: &[&str],
+    depth: usize,
+    min_bytes: u64,
+    display_home: &Option<PathBuf>,
+    out: &mut Vec<OtherCache>,
+) {
+    let Ok(entries) = fs::read_dir(home.join(rel)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A virtualenv parked under ~/.cache is an environment, not a cache:
+        // clearing it would break whatever tool runs from it.
+        if name.starts_with("com.apple.") || name == ".DS_Store" || name.contains("venv") {
+            continue;
+        }
+        let child = format!("{rel}/{name}");
+        if claimed.contains(&child.as_str()) {
+            continue;
+        }
+        let prefix = format!("{child}/");
+        if claimed.iter().any(|c| c.starts_with(&prefix)) {
+            if ft.is_dir() && depth < 2 {
+                collect_unclaimed(
+                    home,
+                    &child,
+                    claimed,
+                    depth + 1,
+                    min_bytes,
+                    display_home,
+                    out,
+                );
+            }
+            continue;
+        }
+        let path = entry.path();
+        let size = dir_size(&path);
+        if size < min_bytes {
+            continue;
+        }
+        out.push(OtherCache {
+            label: short_label(&path, display_home),
+            rel: child,
+            path,
+            size,
+        });
+    }
+}
+
+/// Clear an unlisted cache: a folder keeps itself and loses its contents
+/// (some apps expect the folder to exist); a plain file is removed.
+pub fn clear_other_cache(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to follow a symlink",
+        ));
+    }
+    if meta.is_dir() {
+        clear_dir_contents(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Delete everything inside `dir`, keeping `dir`. Best effort: carries on past
+/// entries it can't remove (an app may hold one open) and reports how many
+/// failed at the end, so one locked file doesn't leave the rest behind.
+pub fn clear_dir_contents(dir: &Path) -> io::Result<()> {
+    let mut failed = 0usize;
+    let mut first: Option<io::Error> = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let result = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => fs::remove_dir_all(entry.path()),
+            Ok(_) => fs::remove_file(entry.path()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            failed += 1;
+            first.get_or_insert(e);
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(e) => Err(io::Error::new(
+            e.kind(),
+            format!("{failed} item(s) could not be removed: {e}"),
+        )),
+    }
+}
+
+/// A simulator device not booted for this many days counts as unused.
+pub const SIM_IDLE_DAYS: u64 = 30;
+
+/// One iOS/watchOS/tvOS/visionOS simulator device and what it holds on disk.
+#[derive(Clone, Debug)]
+pub struct SimDevice {
+    pub udid: String,
+    pub name: String,
+    /// Readable runtime, e.g. `iOS 17.0`.
+    pub runtime: String,
+    /// `Booted`, `Shutdown`, …
+    pub state: String,
+    /// False once the runtime it needs has been removed.
+    pub available: bool,
+    pub path: PathBuf,
+    pub size: u64,
+    /// Whole days since it was last booted, or (never booted) since its
+    /// folder last changed. `None` when neither is known.
+    pub idle_days: Option<u64>,
+}
+
+impl SimDevice {
+    /// A booted device is in use: deleting it would pull it out from under a
+    /// running Simulator, so front-ends show it locked.
+    pub fn booted(&self) -> bool {
+        self.state == "Booted"
+    }
+
+    /// Unused for at least [`SIM_IDLE_DAYS`].
+    pub fn idle(&self) -> bool {
+        !self.booted() && self.idle_days.is_some_and(|d| d >= SIM_IDLE_DAYS)
+    }
+}
+
+/// Every simulator device with its size, largest first. Empty when Xcode's
+/// tools aren't installed. Read-only.
+pub fn simulator_devices() -> Vec<SimDevice> {
+    let Ok(home) = home() else {
+        return Vec::new();
+    };
+    let Some(out) = output_with_timeout(
+        Command::new("xcrun").args(["simctl", "list", "devices", "-j"]),
+        Duration::from_secs(10),
+    ) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_simctl_devices(
+        &String::from_utf8_lossy(&out.stdout),
+        &home.join("Library/Developer/CoreSimulator/Devices"),
+        SystemTime::now(),
+    )
+}
+
+/// Parse `xcrun simctl list devices -j`, measuring each device's folder under
+/// `devices_dir`.
+pub fn parse_simctl_devices(json: &str, devices_dir: &Path, now: SystemTime) -> Vec<SimDevice> {
+    let Some(root) = Json::parse(json) else {
+        return Vec::new();
+    };
+    let Some(Json::Obj(by_runtime)) = root.get("devices") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (runtime_id, list) in by_runtime {
+        let Json::Arr(devices) = list else { continue };
+        for d in devices {
+            let Some(udid) = d.get("udid").and_then(Json::as_str) else {
+                continue;
+            };
+            if !is_udid(udid) {
+                continue;
+            }
+            let path = devices_dir.join(udid);
+            let size = if path.exists() { dir_size(&path) } else { 0 };
+            let last_used = d
+                .get("lastBootedAt")
+                .and_then(Json::as_str)
+                .and_then(parse_iso8601_utc)
+                .or_else(|| fs::metadata(&path).and_then(|m| m.modified()).ok());
+            let idle_days = last_used
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|age| age.as_secs() / 86_400);
+            out.push(SimDevice {
+                udid: udid.to_string(),
+                name: d
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("Simulator")
+                    .to_string(),
+                runtime: runtime_label(runtime_id),
+                state: d
+                    .get("state")
+                    .and_then(Json::as_str)
+                    .unwrap_or("Unknown")
+                    .to_string(),
+                available: d.get("isAvailable").and_then(Json::as_bool).unwrap_or(true),
+                path,
+                size,
+                idle_days,
+            });
+        }
+    }
+    out.sort_by_key(|d| std::cmp::Reverse(d.size));
+    out
+}
+
+/// `com.apple.CoreSimulator.SimRuntime.iOS-17-0` → `iOS 17.0`.
+pub fn runtime_label(id: &str) -> String {
+    let tail = id.rsplit('.').next().unwrap_or(id);
+    let mut parts = tail.split('-');
+    let os = parts.next().unwrap_or(tail);
+    let version: Vec<&str> = parts.collect();
+    if version.is_empty() {
+        os.to_string()
+    } else {
+        format!("{os} {}", version.join("."))
+    }
+}
+
+/// A simulator UDID: hex digits and dashes only. Checked before one is passed
+/// to `simctl`, so nothing else can ever end up as its argument.
+fn is_udid(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// Delete one simulator device with `xcrun simctl delete <udid>`.
+pub fn delete_simulator(udid: &str) -> Result<String, String> {
+    if !is_udid(udid) {
+        return Err(format!("not a simulator UDID: {udid}"));
+    }
+    let out = output_with_timeout(
+        Command::new("xcrun").args(["simctl", "delete", udid]),
+        Duration::from_secs(120),
+    )
+    .ok_or_else(|| "xcrun simctl did not finish".to_string())?;
+    if out.status.success() {
+        Ok(format!("deleted simulator {udid}"))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Parse the leading `YYYY-MM-DDTHH:MM:SS` of an ISO-8601 timestamp as UTC
+/// (simctl writes `…Z`). Anything after the seconds is ignored.
+pub fn parse_iso8601_utc(s: &str) -> Option<SystemTime> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> { s.get(from..to)?.parse().ok() };
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, se) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let secs = days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + se;
+    u64::try_from(secs)
+        .ok()
+        .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Just enough JSON for `simctl`'s output, keeping the library free of
+/// dependencies.
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    /// Key order kept as written.
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Option<Json> {
+        let mut p = JsonParser {
+            b: text.as_bytes(),
+            i: 0,
+        };
+        let v = p.value(0)?;
+        p.ws();
+        (p.i == p.b.len()).then_some(v)
+    }
+
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(kv) => kv.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+/// Nesting deeper than this is refused rather than risking the stack.
+const JSON_MAX_DEPTH: usize = 64;
+
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl JsonParser<'_> {
+    fn ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.i += 1;
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Json> {
+        if depth > JSON_MAX_DEPTH {
+            return None;
+        }
+        self.ws();
+        match *self.b.get(self.i)? {
+            b'{' => self.object(depth),
+            b'[' => self.array(depth),
+            b'"' => self.string().map(Json::Str),
+            b't' => self.literal("true", Json::Bool(true)),
+            b'f' => self.literal("false", Json::Bool(false)),
+            b'n' => self.literal("null", Json::Null),
+            _ => self.number(),
+        }
+    }
+
+    fn literal(&mut self, word: &str, v: Json) -> Option<Json> {
+        if self.b[self.i..].starts_with(word.as_bytes()) {
+            self.i += word.len();
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Option<Json> {
+        self.i += 1; // '{'
+        let mut kv = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Some(Json::Obj(kv));
+        }
+        loop {
+            self.ws();
+            let key = self.string()?;
+            self.ws();
+            if self.b.get(self.i) != Some(&b':') {
+                return None;
+            }
+            self.i += 1;
+            let v = self.value(depth + 1)?;
+            kv.push((key, v));
+            self.ws();
+            match *self.b.get(self.i)? {
+                b',' => self.i += 1,
+                b'}' => {
+                    self.i += 1;
+                    return Some(Json::Obj(kv));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Option<Json> {
+        self.i += 1; // '['
+        let mut items = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Some(Json::Arr(items));
+        }
+        loop {
+            items.push(self.value(depth + 1)?);
+            self.ws();
+            match *self.b.get(self.i)? {
+                b',' => self.i += 1,
+                b']' => {
+                    self.i += 1;
+                    return Some(Json::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let digits = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+        let v = u32::from_str_radix(digits, 16).ok()?;
+        self.i += 4;
+        Some(v)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match *self.b.get(self.i)? {
+                b'"' => {
+                    self.i += 1;
+                    return Some(out);
+                }
+                b'\\' => {
+                    let esc = *self.b.get(self.i + 1)?;
+                    self.i += 2;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hi = self.hex4()?;
+                            let cp = if (0xD800..0xDC00).contains(&hi)
+                                && self.b.get(self.i..self.i + 2) == Some(b"\\u")
+                            {
+                                self.i += 2;
+                                let lo = self.hex4()?;
+                                0x10000 + ((hi - 0xD800) << 10) + lo.wrapping_sub(0xDC00)
+                            } else {
+                                hi
+                            };
+                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    // A run of plain bytes. It ends only at an ASCII `"` or
+                    // `\`, never inside a multi-byte UTF-8 sequence.
+                    let start = self.i;
+                    while !matches!(self.b.get(self.i), None | Some(b'"' | b'\\')) {
+                        self.i += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.b[start..self.i]).ok()?);
+                }
+            }
+        }
+    }
+
+    fn number(&mut self) -> Option<Json> {
+        let start = self.i;
+        while matches!(
+            self.b.get(self.i),
+            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        ) {
+            self.i += 1;
+        }
+        if start == self.i {
+            return None;
+        }
+        std::str::from_utf8(&self.b[start..self.i])
+            .ok()?
+            .parse()
+            .ok()
+            .map(Json::Num)
+    }
+}
+
+/// Chat media sweepmac can clear: the local copy of what a phone-linked app
+/// downloaded. The phone keeps its own copy, and chats stay intact.
+#[derive(Clone, Debug)]
+pub struct AppMedia {
+    pub label: &'static str,
+    /// Process name to check before clearing (the app must be quit).
+    pub app: &'static str,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// WhatsApp's downloaded photos, videos, voice notes and documents.
+pub const WHATSAPP_MEDIA_REL: &str =
+    "Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Message/Media";
+
+/// WhatsApp's media folder and its size, when there is one. Read-only.
+pub fn whatsapp_media() -> Option<AppMedia> {
+    let path = home().ok()?.join(WHATSAPP_MEDIA_REL);
+    if !path.is_dir() {
+        return None;
+    }
+    let size = dir_size(&path);
+    Some(AppMedia {
+        label: "WhatsApp media",
+        app: "WhatsApp",
+        path,
+        size,
+    })
+}
+
+/// Whether a process with exactly this name is running (`pgrep -x`).
+pub fn app_running(process: &str) -> bool {
+    Command::new("pgrep")
+        .args(["-x", process])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Clear an app's media folder, keeping the folder. Refuses while the app is
+/// running: it could be writing a download into the folder right then.
+pub fn clear_app_media(media: &AppMedia) -> Result<(), String> {
+    if app_running(media.app) {
+        return Err(format!("{} is running — quit it first", media.app));
+    }
+    clear_dir_contents(&media.path).map_err(|e| e.to_string())
+}
+
+/// Single files at least this big are reported.
+pub const BIG_FILE_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Personal folders the big-file scan looks in, relative to `$HOME`.
+pub const BIG_FILE_ROOTS: &[&str] = &["Movies", "Downloads", "Desktop"];
+
+/// How deep below each root the big-file walk descends.
+const BIG_WALK_DEPTH: usize = 8;
+
+/// Package folders macOS shows as one file. They are measured whole, never
+/// walked into.
+const BUNDLE_EXTS: &[&str] = &[
+    "app",
+    "photoslibrary",
+    "fcpbundle",
+    "imovielibrary",
+    "logicx",
+    "band",
+    "dmgpart",
+];
+
+/// A large file (or bundle) in a personal folder. Report only: sweepmac never
+/// deletes these — only you know whether a 16 GB recording still matters.
+#[derive(Clone, Debug)]
+pub struct BigFile {
+    pub path: PathBuf,
+    pub label: String,
+    pub size: u64,
+    /// Whole days since it was last modified.
+    pub age_days: Option<u64>,
+}
+
+/// Find files of at least [`BIG_FILE_MIN_BYTES`] under [`BIG_FILE_ROOTS`].
+/// Opt-in, like the git scan: these are personal folders. Read-only.
+pub fn find_big_files_with(on_dir: &mut dyn FnMut(&Path)) -> Vec<BigFile> {
+    let Ok(home) = home() else {
+        return Vec::new();
+    };
+    let roots: Vec<PathBuf> = BIG_FILE_ROOTS.iter().map(|r| home.join(r)).collect();
+    find_big_files_in(
+        &roots,
+        BIG_FILE_MIN_BYTES,
+        SystemTime::now(),
+        &Some(home),
+        on_dir,
+    )
+}
+
+/// [`find_big_files_with`] over explicit roots and threshold.
+pub fn find_big_files_in(
+    roots: &[PathBuf],
+    min_bytes: u64,
+    now: SystemTime,
+    home: &Option<PathBuf>,
+    on_dir: &mut dyn FnMut(&Path),
+) -> Vec<BigFile> {
+    let mut out = Vec::new();
+    for root in roots {
+        walk_big(root, 0, min_bytes, now, home, on_dir, &mut out);
+    }
+    out.sort_by_key(|f| std::cmp::Reverse(f.size));
+    out
+}
+
+fn walk_big(
+    dir: &Path,
+    depth: usize,
+    min_bytes: u64,
+    now: SystemTime,
+    home: &Option<PathBuf>,
+    on_dir: &mut dyn FnMut(&Path),
+    out: &mut Vec<BigFile>,
+) {
+    on_dir(dir);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        let is_bundle = ft.is_dir()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| BUNDLE_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+        if ft.is_dir() && !is_bundle {
+            if depth + 1 < BIG_WALK_DEPTH && !name.starts_with('.') && name != "node_modules" {
+                walk_big(&path, depth + 1, min_bytes, now, home, on_dir, out);
+            }
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let size = if is_bundle {
+            dir_size(&path)
+        } else if meta.is_file() {
+            meta.blocks() * 512
+        } else {
+            continue;
+        };
+        if size < min_bytes {
+            continue;
+        }
+        let age_days = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age.as_secs() / 86_400);
+        out.push(BigFile {
+            label: short_label(&path, home),
+            path,
+            size,
+            age_days,
+        });
+    }
+}
+
+/// Show a file selected in Finder (`open -R`).
+pub fn reveal_in_finder(path: &Path) -> io::Result<()> {
+    Command::new("open").arg("-R").arg(path).spawn().map(|_| ())
 }
 
 // --- Icon assets ---------------------------------------------------------
@@ -3035,5 +3977,302 @@ mod tests {
         let buf = broom_rgba(size, false);
         let mid = ((size / 2 * size + size / 2) * 4) as usize;
         assert_eq!(buf[mid + 3], 255, "tile centre must be opaque");
+    }
+
+    // --- beyond the catalogue ---
+
+    #[test]
+    fn categories_are_consistent() {
+        for c in DISCOVERY_CATEGORIES {
+            assert!(
+                ALL_CATEGORIES.contains(c),
+                "{c} missing from ALL_CATEGORIES"
+            );
+            assert!(
+                !TARGETS.iter().any(|t| t.category == *c),
+                "discovery category {c} must not have TARGETS entries"
+            );
+            assert!(
+                !DEFAULT_CLEAN_CATEGORIES.contains(c),
+                "{c} must stay opt-in"
+            );
+        }
+        for c in OPT_IN_SCAN_CATEGORIES {
+            assert!(DISCOVERY_CATEGORIES.contains(c));
+        }
+    }
+
+    #[test]
+    fn log_names_are_recognised() {
+        for yes in [
+            "app.log",
+            "launchd.out.log",
+            "x.OUT",
+            "worker.err",
+            "app.log.1",
+        ] {
+            assert!(is_log_name(yes), "{yes}");
+        }
+        for no in ["catalog", "notes.txt", "login", "blog.md", "output.json"] {
+            assert!(!is_log_name(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn runaway_logs_are_found_flagged_and_truncated() {
+        let root = scratch_dir("logs");
+        let svc = root.join(".svc/logs");
+        fs::create_dir_all(&svc).unwrap();
+        fs::write(svc.join("big.log"), vec![b'x'; 256 * 1024]).unwrap();
+        fs::write(svc.join("small.log"), b"ok").unwrap();
+        fs::write(svc.join("big.bin"), vec![b'x'; 256 * 1024]).unwrap();
+        // Skipped directories are never entered.
+        fs::create_dir_all(root.join(".svc/node_modules")).unwrap();
+        fs::write(
+            root.join(".svc/node_modules/dep.log"),
+            vec![b'x'; 256 * 1024],
+        )
+        .unwrap();
+        // Symlinks are never followed or reported.
+        std::os::unix::fs::symlink(svc.join("big.log"), svc.join("link.log")).unwrap();
+
+        let roots = vec![root.join(".svc")];
+        let now = SystemTime::now();
+        let found = find_runaway_logs_in(&roots, 128 * 1024, now, &None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path.ends_with("big.log"));
+        assert!(found[0].active, "just written, so still active");
+
+        let later = now + LOG_ACTIVE_WINDOW + Duration::from_secs(60);
+        assert!(!find_runaway_logs_in(&roots, 128 * 1024, later, &None)[0].active);
+
+        truncate_log(&found[0].path).unwrap();
+        assert_eq!(fs::metadata(&found[0].path).unwrap().len(), 0);
+        assert!(find_runaway_logs_in(&roots, 128 * 1024, now, &None).is_empty());
+        assert!(
+            truncate_log(&svc.join("link.log")).is_err(),
+            "symlink refused"
+        );
+        assert!(truncate_log(&svc).is_err(), "directory refused");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_roots_skip_package_stores() {
+        let home = scratch_dir("logroots");
+        for d in [".svc", ".npm", ".Trash", "Projects"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        let roots = log_roots(&home);
+        assert!(roots.contains(&home.join(".svc")));
+        assert!(roots.contains(&home.join("Library/Application Support")));
+        assert!(!roots.contains(&home.join(".npm")));
+        assert!(!roots.contains(&home.join(".Trash")));
+        assert!(
+            !roots.contains(&home.join("Projects")),
+            "projects are never walked"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn other_caches_skip_catalogue_and_apple_entries() {
+        let home = scratch_dir("othercaches");
+        let blob = vec![b'x'; 64 * 1024];
+        for rel in [
+            "Library/Caches/UnityHub",         // unlisted: reported
+            "Library/Caches/pip",              // a target: skipped
+            "Library/Caches/com.apple.Safari", // Apple's: skipped
+            "Library/Caches/Google/Chrome",    // the chrome target, inside Google/
+            "Library/Caches/Google/DriveFS",   // its unlisted sibling: reported
+            ".cache/pre-commit",               // unlisted: reported
+            ".cache/core-backend-venv",        // an environment: skipped
+            ".cache/huggingface/hub",          // the huggingface target
+            ".cache/tiny",                     // under the threshold
+        ] {
+            fs::create_dir_all(home.join(rel)).unwrap();
+            if !rel.ends_with("tiny") {
+                fs::write(home.join(rel).join("blob"), &blob).unwrap();
+            }
+        }
+        fs::write(home.join(".cache/tiny/f"), b"x").unwrap();
+        let found: Vec<String> = find_other_caches_in(&home, 32 * 1024)
+            .into_iter()
+            .map(|c| c.rel)
+            .collect();
+        let mut sorted = found.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                ".cache/pre-commit",
+                "Library/Caches/Google/DriveFS",
+                "Library/Caches/UnityHub"
+            ],
+            "{found:?}"
+        );
+
+        let unity = home.join("Library/Caches/UnityHub");
+        clear_other_cache(&unity).unwrap();
+        assert!(unity.is_dir(), "the folder itself stays");
+        assert_eq!(fs::read_dir(&unity).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn new_dev_targets_are_listed() {
+        assert_eq!(target_by_id("gh").unwrap().rel, ".cache/gh");
+        assert_eq!(
+            target_by_id("swiftpm").unwrap().rel,
+            "Library/Caches/org.swift.swiftpm"
+        );
+    }
+
+    const SIMCTL_JSON: &str = r#"{
+      "devices" : {
+        "com.apple.CoreSimulator.SimRuntime.iOS-17-0" : [
+          {
+            "lastBootedAt" : "2026-09-01T10:00:00Z",
+            "udid" : "B3C56B93-E723-4502-AE7A-1568B4364FA2",
+            "isAvailable" : true,
+            "state" : "Shutdown",
+            "name" : "iPhone 15 \"Pro\" é"
+          },
+          {
+            "udid" : "2420EC94-A9D5-402A-9051-2EE47E9BFDCE",
+            "isAvailable" : false,
+            "state" : "Booted",
+            "name" : "iPad",
+            "lastBootedAt" : "2026-11-24T09:00:00Z"
+          },
+          { "udid" : "../../etc", "name" : "evil", "state" : "Shutdown" }
+        ],
+        "com.apple.CoreSimulator.SimRuntime.watchOS-10-2" : []
+      }
+    }"#;
+
+    #[test]
+    fn simctl_devices_are_parsed() {
+        let now = parse_iso8601_utc("2026-11-24T12:00:00Z").unwrap();
+        let dir = scratch_dir("sims");
+        let devs = parse_simctl_devices(SIMCTL_JSON, &dir, now);
+        assert_eq!(devs.len(), 2, "a non-UDID entry is dropped");
+        let phone = devs.iter().find(|d| d.name.starts_with("iPhone")).unwrap();
+        assert_eq!(phone.name, "iPhone 15 \"Pro\" é");
+        assert_eq!(phone.runtime, "iOS 17.0");
+        assert_eq!(phone.idle_days, Some(84));
+        assert!(phone.idle() && phone.available && !phone.booted());
+        let ipad = devs.iter().find(|d| d.name == "iPad").unwrap();
+        assert!(ipad.booted() && !ipad.idle() && !ipad.available);
+        assert!(parse_simctl_devices("not json", &dir, now).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_simulator_refuses_non_udids() {
+        assert!(delete_simulator("../x").is_err());
+        assert!(delete_simulator("A B").is_err());
+        assert!(delete_simulator("").is_err());
+    }
+
+    #[test]
+    fn runtime_labels_are_readable() {
+        assert_eq!(
+            runtime_label("com.apple.CoreSimulator.SimRuntime.iOS-18-2"),
+            "iOS 18.2"
+        );
+        assert_eq!(
+            runtime_label("com.apple.CoreSimulator.SimRuntime.xrOS-2-0"),
+            "xrOS 2.0"
+        );
+        assert_eq!(runtime_label("weird"), "weird");
+    }
+
+    #[test]
+    fn iso8601_timestamps_parse_as_utc() {
+        let t = parse_iso8601_utc("1970-01-02T00:00:01Z").unwrap();
+        assert_eq!(t.duration_since(UNIX_EPOCH).unwrap().as_secs(), 86_401);
+        let t = parse_iso8601_utc("2026-11-24T12:00:00.123Z").unwrap();
+        assert_eq!(
+            t.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            1_795_521_600
+        );
+        assert!(parse_iso8601_utc("2026-13-01T00:00:00Z").is_none());
+        assert!(parse_iso8601_utc("yesterday").is_none());
+    }
+
+    #[test]
+    fn json_parser_handles_the_basics() {
+        let v = Json::parse(r#" {"a":[1,-2.5e3,true,false,null],"b":{"c":"😀"}} "#).unwrap();
+        assert_eq!(
+            v.get("a"),
+            Some(&Json::Arr(vec![
+                Json::Num(1.0),
+                Json::Num(-2500.0),
+                Json::Bool(true),
+                Json::Bool(false),
+                Json::Null
+            ]))
+        );
+        assert_eq!(
+            v.get("b").and_then(|b| b.get("c")).and_then(Json::as_str),
+            Some("😀")
+        );
+        assert!(Json::parse("{\"a\":1,}").is_none());
+        assert!(Json::parse("[1] trailing").is_none());
+        assert!(
+            Json::parse(&"[".repeat(500)).is_none(),
+            "deep nesting refused"
+        );
+    }
+
+    #[test]
+    fn app_media_is_cleared_but_its_folder_kept() {
+        let dir = scratch_dir("media");
+        fs::create_dir_all(dir.join("chat@s.whatsapp.net")).unwrap();
+        fs::write(dir.join("chat@s.whatsapp.net/a.jpg"), b"jpg").unwrap();
+        let media = AppMedia {
+            label: "test media",
+            app: "sweepmac-test-no-such-process",
+            path: dir.clone(),
+            size: 3,
+        };
+        clear_app_media(&media).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn big_files_are_reported_and_bundles_measured_whole() {
+        let root = scratch_dir("big");
+        fs::create_dir_all(root.join("Movies/clips")).unwrap();
+        fs::write(root.join("Movies/clips/rec.mp4"), vec![b'x'; 256 * 1024]).unwrap();
+        fs::write(root.join("Movies/small.mov"), b"x").unwrap();
+        fs::create_dir_all(root.join("Movies/Show.fcpbundle/Media")).unwrap();
+        fs::write(
+            root.join("Movies/Show.fcpbundle/Media/a.mov"),
+            vec![b'x'; 256 * 1024],
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("Movies/.hidden")).unwrap();
+        fs::write(root.join("Movies/.hidden/x.mp4"), vec![b'x'; 256 * 1024]).unwrap();
+
+        let mut dirs = 0;
+        let found = find_big_files_in(
+            &[root.join("Movies")],
+            128 * 1024,
+            SystemTime::now(),
+            &None,
+            &mut |_| dirs += 1,
+        );
+        let mut names: Vec<String> = found
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["Show.fcpbundle", "rec.mp4"]);
+        assert!(dirs >= 2, "progress reported per directory");
+        let _ = fs::remove_dir_all(&root);
     }
 }

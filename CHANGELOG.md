@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+Finds space the catalogue can't name in advance. Prompted by a 4 GB-free Mac
+where the biggest items were none of the known caches.
+
+- New `logs` category: log files of 256 MB or more in home dotfolders and
+  `~/Library/Application Support`, marked "still growing" when written in the
+  last 10 minutes. Cleaning empties them in place (`truncate`), never deletes,
+  so a running service keeps its file and the space is freed now.
+- New `other` category: folders of 100 MB or more in `~/Library/Caches` and
+  `~/.cache` that no target names (Apple's `com.apple.*` excluded). A folder
+  that contains a target, such as `Library/Caches/Google`, is opened one level
+  so its unlisted siblings still show. Emptied in place when cleaned.
+- `logs` and `other` are reported by every scan, including a plain `--clean`,
+  but cleaned only when asked for (`-c logs,other` / `--all`); the GUI shows
+  them unticked.
+- New `dev` targets: GitHub CLI cache (`~/.cache/gh`) and Swift Package
+  Manager cache (`~/Library/Caches/org.swift.swiftpm`).
+- Simulator devices are listed one by one with size, runtime and days unused
+  (from `simctl list devices -j`). `--old-simulators [DAYS]` deletes devices
+  unused for DAYS (default 30) with `xcrun simctl delete <udid>`; the GUI has
+  per-device ticks and "Select N unused 30+ days". Booted devices are locked.
+- `--whatsapp-media` and the GUI's **Chat media** section clear WhatsApp's
+  `Message/Media` folder behind their own confirmation, refusing while WhatsApp
+  runs.
+- New opt-in `big` category and GUI **Big files** section: files of 2 GB or
+  more in Movies, Downloads and Desktop (bundles such as `.fcpbundle` measured
+  whole). Report only, with **Show in Finder**.
+- A tiny dependency-free JSON reader for `simctl` output keeps the CLI
+  std-only.
+
 ## v0.3.3 — 2026-10-15
 
 - New `dev` targets: uv cache (`~/.cache/uv`), npx cache (`~/.npm/_npx`),

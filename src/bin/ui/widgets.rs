@@ -392,6 +392,51 @@ pub fn select_row(ui: &mut egui::Ui, t: &Tokens, v: RowView<'_>) -> bool {
     toggled
 }
 
+/// A row with no checkbox: name, size and one button on the right. Same
+/// layout rule as [`select_row`]: the right side is laid out first and the name
+/// truncates into what remains, so a long path never paints under the button.
+/// Returns true when the button is clicked.
+#[allow(clippy::too_many_arguments)]
+pub fn action_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    name: &str,
+    note: Option<&str>,
+    size: u64,
+    details: Option<&str>,
+    button: egui::Button<'static>,
+    enabled: bool,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(enabled, button).clicked() {
+                clicked = true;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(human(size))
+                    .size(style::T_LABEL)
+                    .color(t.text),
+            );
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let label = ui.add(
+                    egui::Label::new(RichText::new(name).size(style::T_BODY).color(t.text))
+                        .truncate()
+                        .selectable(false),
+                );
+                if let Some(d) = details {
+                    label.on_hover_text(RichText::new(d).size(style::T_META).monospace());
+                }
+            });
+        });
+    });
+    if let Some(note) = note {
+        ui.label(style::meta(t, note));
+    }
+    clicked
+}
+
 /// The persistent contextual action bar. Returns true when the primary action
 /// is clicked.
 pub struct ActionBarResult {

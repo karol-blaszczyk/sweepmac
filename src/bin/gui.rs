@@ -25,12 +25,15 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::RichText;
 use sweepmac::{
-    action_enabled, bulk_selectable_keys, clean_build_dir, clean_target, dir_size, disk_free,
-    docker_info_with, find_git_repos_with, find_node_modules_with, home, human, persist_pty_limit,
-    progress_label, pty_status, raise_pty_limit, remove_worktree, scan_with, summarize,
-    target_by_id, DockerImage, DockerInfo, DockerVolume, GitRepo, NodeModules, PtyLevel, PtyStatus,
-    Risk, Selectable, SelectionSummary, Worktree, WorktreeKind, ALL_CATEGORIES,
-    DEFAULT_CLEAN_CATEGORIES,
+    action_enabled, bulk_selectable_keys, clean_build_dir, clean_target, clear_app_media,
+    clear_other_cache, delete_simulator, dir_size, disk_free, docker_info_with,
+    find_big_files_with, find_git_repos_with, find_node_modules_with, find_other_caches,
+    find_runaway_logs, home, human, persist_pty_limit, progress_label, pty_status, raise_pty_limit,
+    remove_worktree, reveal_in_finder, scan_with, simulator_devices, summarize, target_by_id,
+    truncate_log, whatsapp_media, AppMedia, BigFile, DockerImage, DockerInfo, DockerVolume,
+    GitRepo, LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable,
+    SelectionSummary, SimDevice, Worktree, WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES,
+    SIM_IDLE_DAYS,
 };
 
 use ui::style::{self, Tokens};
@@ -118,6 +121,24 @@ enum Job {
         size: u64,
     },
     Simulators,
+    /// Empty a runaway log file in place.
+    TruncateLog {
+        label: String,
+        path: PathBuf,
+        size: u64,
+    },
+    /// Clear a cache folder the catalogue doesn't name.
+    OtherCache {
+        label: String,
+        path: PathBuf,
+        size: u64,
+    },
+    /// `xcrun simctl delete <udid>`.
+    SimDevice {
+        udid: String,
+        label: String,
+        size: u64,
+    },
 }
 
 impl Job {
@@ -125,7 +146,11 @@ impl Job {
         match self {
             Job::Cache { desc, .. } => desc.clone(),
             Job::DockerPrune { label, .. } => label.clone(),
-            Job::NodeModules { label, .. } | Job::BuildDir { label, .. } => label.clone(),
+            Job::NodeModules { label, .. }
+            | Job::BuildDir { label, .. }
+            | Job::TruncateLog { label, .. }
+            | Job::OtherCache { label, .. }
+            | Job::SimDevice { label, .. } => label.clone(),
             Job::Simulators => "Unavailable iOS simulators".to_string(),
         }
     }
@@ -134,7 +159,10 @@ impl Job {
         match self {
             Job::Cache { size, .. }
             | Job::NodeModules { size, .. }
-            | Job::BuildDir { size, .. } => *size,
+            | Job::BuildDir { size, .. }
+            | Job::TruncateLog { size, .. }
+            | Job::OtherCache { size, .. }
+            | Job::SimDevice { size, .. } => *size,
             // Docker/simctl report their own reclaim; we don't pre-credit it.
             Job::DockerPrune { .. } | Job::Simulators => 0,
         }
@@ -158,6 +186,8 @@ struct Review {
 enum Danger {
     /// Delete Docker volumes — destroys their contents.
     DockerVolumes { names: Vec<String>, total: u64 },
+    /// Clear a chat app's downloaded media — personal data, not a cache.
+    AppMedia { media: AppMedia },
 }
 
 /// Removing one git worktree. Individual opt-in by design: this is never part
@@ -183,7 +213,14 @@ enum Msg {
         sims: u64,
         disk: (u64, u64),
         pty: Option<PtyStatus>,
+        logs: Vec<LogFile>,
+        other: Vec<OtherCache>,
+        sim_devices: Vec<SimDevice>,
+        whatsapp: Option<AppMedia>,
     },
+    /// The opt-in big-file walk entered a new directory.
+    BigProgress(String),
+    BigScanned(Vec<BigFile>),
     DockerScanned(Option<DockerInfo>),
     NmScanned(Vec<NodeModules>),
     GitScanned(Vec<GitRepo>),
@@ -256,6 +293,20 @@ struct App {
     /// True once the user has asked for a repository scan in this session.
     git_requested: bool,
 
+    /// Log files over the runaway threshold, largest first.
+    logs: Vec<LogFile>,
+    /// Cache folders the catalogue doesn't name.
+    other_caches: Vec<OtherCache>,
+    /// Every simulator device, largest first.
+    sim_devices: Vec<SimDevice>,
+    /// WhatsApp's downloaded media, when there is any.
+    whatsapp: Option<AppMedia>,
+    /// Large files in personal folders. Opt-in: walked only when asked.
+    big_files: Vec<BigFile>,
+    big_scanning: bool,
+    big_progress: String,
+    big_requested: bool,
+
     /// The shared selection for safe/conditional items, keyed by `Selectable`.
     selected: HashSet<String>,
     /// Volumes are deliberately kept out of the shared selection.
@@ -289,6 +340,7 @@ struct App {
     nm_rx: Option<Receiver<Msg>>,
     docker_rx: Option<Receiver<Msg>>,
     git_rx: Option<Receiver<Msg>>,
+    big_rx: Option<Receiver<Msg>>,
 
     /// Set to stop a running batch after its current item. Reset at the start
     /// of each `run_*`. Scans are read-only and are never cancelled by this —
@@ -320,6 +372,15 @@ impl App {
             git_scanning: false,
             git_progress: String::new(),
             git_requested: false,
+            logs: Vec::new(),
+            other_caches: Vec::new(),
+            sim_devices: Vec::new(),
+            whatsapp: None,
+            big_files: Vec::new(),
+            big_scanning: false,
+            big_progress: String::new(),
+            big_requested: false,
+            big_rx: None,
             selected: HashSet::new(),
             vol_selected: HashSet::new(),
             img_selected: HashSet::new(),
@@ -387,11 +448,28 @@ impl App {
                 .filter(|p| p.exists())
                 .map(|p| dir_size(&p))
                 .unwrap_or(0);
+            // Beyond the catalogue: found by walking, never preselected.
+            let step = |s: &str| {
+                let _ = tx.send(Msg::ScanProgress(s.into()));
+                ctx.request_repaint();
+            };
+            step("Looking for runaway log files…");
+            let logs = find_runaway_logs();
+            step("Looking for caches outside the catalogue…");
+            let other = find_other_caches();
+            step("Listing simulator devices…");
+            let sim_devices = simulator_devices();
+            step("Measuring WhatsApp media…");
+            let whatsapp = whatsapp_media().filter(|m| m.size > 0);
             let _ = tx.send(Msg::Scanned {
                 rows,
                 sims,
                 disk: disk_free().unwrap_or((0, 0)),
                 pty: pty_status(),
+                logs,
+                other,
+                sim_devices,
+                whatsapp,
             });
             ctx.request_repaint();
         });
@@ -481,6 +559,31 @@ impl App {
         });
     }
 
+    /// Walk Movies, Downloads and Desktop for big files. Opt-in, like the git
+    /// scan: these are personal folders, and macOS may ask to allow access.
+    fn start_big_scan(&mut self) {
+        self.big_requested = true;
+        self.big_scanning = true;
+        self.big_progress.clear();
+        let (tx, rx): (Sender<Msg>, Receiver<Msg>) = std::sync::mpsc::channel();
+        self.big_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let dir_tx = tx.clone();
+            let dir_ctx = ctx.clone();
+            let mut last = Instant::now() - Duration::from_secs(1);
+            let found = find_big_files_with(&mut |p: &Path| {
+                if last.elapsed() >= Duration::from_millis(80) {
+                    last = Instant::now();
+                    let _ = dir_tx.send(Msg::BigProgress(format!("walking {}", short_home(p))));
+                    dir_ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(Msg::BigScanned(found));
+            ctx.request_repaint();
+        });
+    }
+
     /// Every worktree found, flattened — the sections and the review both want
     /// the list without the per-repo nesting.
     fn worktrees(&self) -> impl Iterator<Item = &Worktree> {
@@ -519,7 +622,22 @@ impl App {
                 Risk::Regenerable,
             ));
         }
-        if self.sims > 0 {
+        for l in &self.logs {
+            items.push(Selectable::new(log_key(&l.path), l.size, Risk::Conditional));
+        }
+        for o in &self.other_caches {
+            items.push(Selectable::new(
+                other_key(&o.path),
+                o.size,
+                Risk::Conditional,
+            ));
+        }
+        for d in &self.sim_devices {
+            items.push(
+                Selectable::new(sim_key(&d.udid), d.size, Risk::Conditional).locked(d.booted()),
+            );
+        }
+        if self.sims > 0 && self.sim_devices.is_empty() {
             // Counted as an item but credited 0 bytes: the tree size is the
             // whole CoreSimulator folder, not what `delete unavailable` frees.
             items.push(Selectable::new("sims", 0, Risk::Conditional));
@@ -677,6 +795,63 @@ impl App {
             }
         }
 
+        // Runaway logs.
+        let logs: Vec<&LogFile> = self
+            .logs
+            .iter()
+            .filter(|l| self.selected.contains(&log_key(&l.path)))
+            .collect();
+        if !logs.is_empty() {
+            let bytes: u64 = logs.iter().map(|l| l.size).sum();
+            groups.push(("Runaway log files".to_string(), logs.len(), bytes));
+            for l in logs {
+                keys.push(log_key(&l.path));
+                jobs.push(Job::TruncateLog {
+                    label: l.label.clone(),
+                    path: l.path.clone(),
+                    size: l.size,
+                });
+            }
+        }
+
+        // Caches outside the catalogue.
+        let others: Vec<&OtherCache> = self
+            .other_caches
+            .iter()
+            .filter(|o| self.selected.contains(&other_key(&o.path)))
+            .collect();
+        if !others.is_empty() {
+            let bytes: u64 = others.iter().map(|o| o.size).sum();
+            groups.push(("Other caches".to_string(), others.len(), bytes));
+            for o in others {
+                keys.push(other_key(&o.path));
+                jobs.push(Job::OtherCache {
+                    label: o.label.clone(),
+                    path: o.path.clone(),
+                    size: o.size,
+                });
+            }
+        }
+
+        // Simulator devices — never a booted one.
+        let devices: Vec<&SimDevice> = self
+            .sim_devices
+            .iter()
+            .filter(|d| !d.booted() && self.selected.contains(&sim_key(&d.udid)))
+            .collect();
+        if !devices.is_empty() {
+            let bytes: u64 = devices.iter().map(|d| d.size).sum();
+            groups.push(("Simulator devices".to_string(), devices.len(), bytes));
+            for d in devices {
+                keys.push(sim_key(&d.udid));
+                jobs.push(Job::SimDevice {
+                    udid: d.udid.clone(),
+                    label: format!("{} ({})", d.name, d.runtime),
+                    size: d.size,
+                });
+            }
+        }
+
         if self.selected.contains("sims") && self.sims > 0 {
             // 0 bytes: only simctl knows how much of the tree is unavailable.
             groups.push(("iOS simulators".to_string(), 1, 0));
@@ -792,6 +967,51 @@ impl App {
                                 freed += size;
                                 let _ = tx
                                     .send(Msg::Log(format!("  removed {label} ({})", human(size))));
+                            }
+                            Err(e) => {
+                                failures += 1;
+                                let _ = tx.send(Msg::Log(format!("  FAILED {label}: {e}")));
+                            }
+                        }
+                    }
+                    Job::TruncateLog { label, path, size } => {
+                        let _ = tx.send(Msg::Log(format!("truncate {}", path.display())));
+                        ctx.request_repaint();
+                        match truncate_log(&path) {
+                            Ok(()) => {
+                                freed += size;
+                                let _ = tx
+                                    .send(Msg::Log(format!("  emptied {label} ({})", human(size))));
+                            }
+                            Err(e) => {
+                                failures += 1;
+                                let _ = tx.send(Msg::Log(format!("  FAILED {label}: {e}")));
+                            }
+                        }
+                    }
+                    Job::OtherCache { label, path, size } => {
+                        let _ = tx.send(Msg::Log(format!("clear {}", path.display())));
+                        ctx.request_repaint();
+                        match clear_other_cache(&path) {
+                            Ok(()) => {
+                                freed += size;
+                                let _ = tx
+                                    .send(Msg::Log(format!("  cleared {label} ({})", human(size))));
+                            }
+                            Err(e) => {
+                                failures += 1;
+                                let _ = tx.send(Msg::Log(format!("  FAILED {label}: {e}")));
+                            }
+                        }
+                    }
+                    Job::SimDevice { udid, label, size } => {
+                        let _ = tx.send(Msg::Log(format!("$ xcrun simctl delete {udid}")));
+                        ctx.request_repaint();
+                        match delete_simulator(&udid) {
+                            Ok(_) => {
+                                freed += size;
+                                let _ = tx
+                                    .send(Msg::Log(format!("  deleted {label} ({})", human(size))));
                             }
                             Err(e) => {
                                 failures += 1;
@@ -923,6 +1143,32 @@ impl App {
                             w::plural(count),
                             human(total)
                         ),
+                        rescan: true,
+                    });
+                    ctx.request_repaint();
+                });
+            }
+            Danger::AppMedia { media } => {
+                self.status = format!("Clearing {}…", media.label);
+                thread::spawn(move || {
+                    let _ = tx.send(Msg::Log(format!("clear {}", media.path.display())));
+                    ctx.request_repaint();
+                    let (ok, freed, summary) = match clear_app_media(&media) {
+                        Ok(()) => (
+                            true,
+                            media.size,
+                            format!("Cleared {} ({})", media.label, human(media.size)),
+                        ),
+                        Err(e) => {
+                            let _ = tx.send(Msg::Log(format!("  FAILED: {e}")));
+                            (false, 0, format!("Could not clear {}: {e}", media.label))
+                        }
+                    };
+                    let _ = cancel;
+                    let _ = tx.send(Msg::Done {
+                        freed,
+                        ok,
+                        summary,
                         rescan: true,
                     });
                     ctx.request_repaint();
@@ -1140,11 +1386,30 @@ impl App {
                     sims,
                     disk,
                     pty,
+                    logs,
+                    other,
+                    sim_devices,
+                    whatsapp,
                 } => {
                     self.rows = rows;
                     self.sims = sims;
                     self.disk = disk;
                     self.pty = pty;
+                    // Drop ticks for items that are gone (emptied, deleted).
+                    let live: HashSet<String> = logs
+                        .iter()
+                        .map(|l| log_key(&l.path))
+                        .chain(other.iter().map(|o| other_key(&o.path)))
+                        .chain(sim_devices.iter().map(|d| sim_key(&d.udid)))
+                        .collect();
+                    self.selected.retain(|k| {
+                        !(k.starts_with("log:") || k.starts_with("other:") || k.starts_with("sim:"))
+                            || live.contains(k)
+                    });
+                    self.logs = logs;
+                    self.other_caches = other;
+                    self.sim_devices = sim_devices;
+                    self.whatsapp = whatsapp;
                     // A worker may have started while this scan was in flight;
                     // its Done, not the scan, ends the Working phase then.
                     if self.phase == Phase::Scanning {
@@ -1204,7 +1469,28 @@ impl App {
                 | Msg::NmProgress { .. }
                 | Msg::NmFound(_)
                 | Msg::GitProgress { .. }
-                | Msg::DockerProgress(_) => {}
+                | Msg::DockerProgress(_)
+                | Msg::BigProgress(_)
+                | Msg::BigScanned(_) => {}
+            }
+        }
+
+        let mut big_batch: Vec<Msg> = Vec::new();
+        if let Some(rx) = &self.big_rx {
+            while let Ok(msg) = rx.try_recv() {
+                big_batch.push(msg);
+            }
+        }
+        for msg in big_batch {
+            match msg {
+                Msg::BigProgress(s) => self.big_progress = s,
+                Msg::BigScanned(found) => {
+                    self.big_files = found;
+                    self.big_scanning = false;
+                    self.big_progress.clear();
+                    self.big_rx = None;
+                }
+                _ => {}
             }
         }
 
@@ -1309,6 +1595,14 @@ struct Effects {
     rescan_git: bool,
     /// A single worktree the user asked to remove.
     remove_wt: Option<Worktree>,
+    /// Tick every simulator device unused for SIM_IDLE_DAYS or more.
+    sim_select_idle: bool,
+    /// Start (or repeat) the opt-in big-file walk.
+    rescan_big: bool,
+    /// Show this file in Finder.
+    reveal: Option<PathBuf>,
+    /// Open the confirmation for clearing WhatsApp media.
+    request_media: bool,
 }
 
 /// Display groups for cache categories, in first-screen order.
@@ -1333,6 +1627,31 @@ fn gitbuild_key(p: &std::path::Path) -> String {
 }
 fn vol_key(name: &str) -> String {
     format!("vol:{name}")
+}
+fn log_key(p: &std::path::Path) -> String {
+    format!("log:{}", p.display())
+}
+fn other_key(p: &std::path::Path) -> String {
+    format!("other:{}", p.display())
+}
+fn sim_key(udid: &str) -> String {
+    format!("sim:{udid}")
+}
+
+/// "unused 84 days", "booted now", … for a simulator row.
+fn sim_note(d: &SimDevice) -> String {
+    if d.booted() {
+        "booted now".to_string()
+    } else if !d.available {
+        "unavailable — its runtime was removed".to_string()
+    } else {
+        match d.idle_days {
+            Some(0) => "used today".to_string(),
+            Some(1) => "unused 1 day".to_string(),
+            Some(n) => format!("unused {n} days"),
+            None => "never used".to_string(),
+        }
+    }
 }
 
 /// Display path for a progress line, shortened to `~/…` under the home
@@ -1512,12 +1831,22 @@ impl App {
 
                         self.recommended_section(ui, &mut fx);
                         ui.add_space(style::SECTION_GAP);
+                        if !self.logs.is_empty() {
+                            self.logs_section(ui, &mut fx);
+                            ui.add_space(style::SECTION_GAP);
+                        }
                         self.cache_groups(ui, &mut fx);
                         ui.add_space(style::SECTION_GAP);
                         self.advanced_section(ui, can_act, &mut fx);
                         ui.add_space(style::SECTION_GAP);
                         self.git_section(ui, can_act, &mut fx);
                         ui.add_space(style::SECTION_GAP);
+                        self.big_files_section(ui, &mut fx);
+                        ui.add_space(style::SECTION_GAP);
+                        if self.whatsapp.is_some() {
+                            self.media_section(ui, can_act, &mut fx);
+                            ui.add_space(style::SECTION_GAP);
+                        }
                         self.danger_section(ui, can_act, &mut fx);
                         ui.add_space(style::SECTION_GAP);
                         w::activity_section(
@@ -1622,6 +1951,32 @@ impl App {
                 }
                 if let Some(wt) = std::mem::take(&mut fx.remove_wt) {
                     self.remove_wt = Some(RemoveWorktree { wt });
+                }
+                if fx.sim_select_idle {
+                    let keys: Vec<String> = self
+                        .sim_devices
+                        .iter()
+                        .filter(|d| d.idle())
+                        .map(|d| sim_key(&d.udid))
+                        .collect();
+                    self.selected.extend(keys);
+                }
+                if fx.rescan_big {
+                    self.start_big_scan();
+                }
+                if let Some(path) = fx.reveal.take() {
+                    if let Err(e) = reveal_in_finder(&path) {
+                        self.push_activity(
+                            false,
+                            format!("Could not reveal {}: {e}", path.display()),
+                        );
+                    }
+                }
+                if fx.request_media {
+                    if let Some(media) = self.whatsapp.clone() {
+                        self.danger_ack = false;
+                        self.danger = Some(Danger::AppMedia { media });
+                    }
                 }
                 if let Some(persist) = fx.pty_action {
                     self.run_pty(persist);
@@ -1785,6 +2140,59 @@ impl App {
             ui.add_space(8.0);
         }
 
+        if !self.other_caches.is_empty() {
+            let bytes: u64 = self.other_caches.iter().map(|o| o.size).sum();
+            let has_selected = self
+                .other_caches
+                .iter()
+                .any(|o| self.selected.contains(&other_key(&o.path)));
+            w::collapsing_group(
+                ui,
+                &t,
+                w::GroupSpec {
+                    id: "other-caches",
+                    title: "Other caches",
+                    count: self.other_caches.len(),
+                    bytes,
+                    default_open: has_selected,
+                    tint: None,
+                },
+                |ui| {
+                    ui.label(style::meta(
+                        &t,
+                        "Not in sweepmac's catalogue. Most are app caches that rebuild themselves, \
+                         but check the name before you tick one. Each folder is kept and emptied.",
+                    ));
+                    ui.add_space(4.0);
+                    for (n, o) in self.other_caches.iter().enumerate() {
+                        if n > 0 {
+                            ui.add_space(style::ROW_GAP);
+                        }
+                        let key = other_key(&o.path);
+                        let toggled = w::select_row(
+                            ui,
+                            &t,
+                            RowView {
+                                name: &o.label,
+                                note: None,
+                                size: o.size,
+                                checked: self.selected.contains(&key),
+                                enabled: true,
+                                locked: false,
+                                lock_note: None,
+                                details: Some(&o.path.to_string_lossy()),
+                                tint: t.caution,
+                            },
+                        );
+                        if toggled {
+                            fx.toggles.push(key);
+                        }
+                    }
+                },
+            );
+            ui.add_space(8.0);
+        }
+
         let empty = self.rows.iter().filter(|r| r.size == 0).count();
         if empty > 0 {
             ui.label(style::meta(
@@ -1809,7 +2217,11 @@ impl App {
             .map(|d| docker_prune_kinds(d).len())
             .unwrap_or(0)
             + self.node_modules.len()
-            + usize::from(self.sims > 0);
+            + if self.sim_devices.is_empty() {
+                usize::from(self.sims > 0)
+            } else {
+                self.sim_devices.len()
+            };
 
         w::collapsing_group(
             ui,
@@ -2048,31 +2460,86 @@ impl App {
                 }
 
                 // iOS simulators.
-                if self.sims > 0 {
+                if self.sims > 0 || !self.sim_devices.is_empty() {
                     ui.add_space(12.0);
-                    style::section_label(ui, &t, "IOS SIMULATORS");
+                    let idle = self.sim_devices.iter().filter(|d| d.idle()).count();
+                    ui.horizontal(|ui| {
+                        style::section_label(ui, &t, "IOS SIMULATORS");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if idle > 0
+                                && ui
+                                    .add(style::quiet_button(
+                                        &t,
+                                        &format!("Select {idle} unused {SIM_IDLE_DAYS}+ days"),
+                                    ))
+                                    .clicked()
+                            {
+                                fx.sim_select_idle = true;
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
-                    let toggled = w::select_row(
-                        ui,
-                        &t,
-                        RowView {
-                            name: "iOS simulators (CoreSimulator)",
-                            note: Some(
-                                "Size is the whole simulator folder; cleaning deletes only \
-                                 unavailable runtimes (xcrun simctl delete unavailable) — \
-                                 usually a fraction of it",
-                            ),
-                            size: self.sims,
-                            checked: self.selected.contains("sims"),
-                            enabled: true,
-                            locked: false,
-                            lock_note: None,
-                            details: None,
-                            tint: t.caution,
-                        },
-                    );
-                    if toggled {
-                        fx.toggles.push("sims".to_string());
+                    for (n, d) in self.sim_devices.iter().filter(|d| d.size > 0).enumerate() {
+                        if n > 0 {
+                            ui.add_space(style::ROW_GAP);
+                        }
+                        let key = sim_key(&d.udid);
+                        let name = format!("{} ({})", d.name, d.runtime);
+                        let note = sim_note(d);
+                        let toggled = w::select_row(
+                            ui,
+                            &t,
+                            RowView {
+                                name: &name,
+                                note: Some(&note),
+                                size: d.size,
+                                checked: self.selected.contains(&key),
+                                enabled: !d.booted(),
+                                locked: d.booted(),
+                                lock_note: Some("booted"),
+                                details: Some(&d.udid),
+                                tint: t.caution,
+                            },
+                        );
+                        if toggled {
+                            fx.toggles.push(key);
+                        }
+                    }
+                    if !self.sim_devices.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(style::meta(
+                            &t,
+                            "Deleting a device removes the apps and data installed in it. Xcode \
+                             creates a fresh one when you next pick that device.",
+                        ));
+                        ui.add_space(8.0);
+                    }
+                    // Without a device list (simctl didn't answer), fall back to
+                    // the folder-level row: `delete unavailable` is all we can do.
+                    // With one, unavailable devices are listed and deletable above.
+                    if self.sim_devices.is_empty() {
+                        let toggled = w::select_row(
+                            ui,
+                            &t,
+                            RowView {
+                                name: "iOS simulators (CoreSimulator)",
+                                note: Some(
+                                    "Size is the whole simulator folder; cleaning deletes only \
+                                     unavailable runtimes (xcrun simctl delete unavailable) — \
+                                     usually a fraction of it",
+                                ),
+                                size: self.sims,
+                                checked: self.selected.contains("sims"),
+                                enabled: true,
+                                locked: false,
+                                lock_note: None,
+                                details: None,
+                                tint: t.caution,
+                            },
+                        );
+                        if toggled {
+                            fx.toggles.push("sims".to_string());
+                        }
                     }
                 }
             },
@@ -2378,6 +2845,184 @@ impl App {
         }
     }
 
+    /// Runaway log files — shown open right under the recommendations, because
+    /// a log that grows a gigabyte a day is usually the biggest single item.
+    /// Opt-in ticks: emptying a log loses its contents.
+    fn logs_section(&self, ui: &mut egui::Ui, fx: &mut Effects) {
+        let t = self.tokens;
+        let bytes: u64 = self.logs.iter().map(|l| l.size).sum();
+        w::collapsing_group(
+            ui,
+            &t,
+            w::GroupSpec {
+                id: "runaway-logs",
+                title: "Runaway log files",
+                count: self.logs.len(),
+                bytes,
+                default_open: true,
+                tint: Some(t.caution),
+            },
+            |ui| {
+                ui.label(style::meta(
+                    &t,
+                    "Log files over 256 MB. Ticked ones are emptied in place, not deleted, so \
+                     whatever writes them keeps running.",
+                ));
+                if self.logs.iter().any(|l| l.active) {
+                    ui.label(style::meta(
+                        &t,
+                        "\"Still growing\" means a process is writing it right now: it will \
+                         refill until that process's log level or rotation is fixed.",
+                    ));
+                }
+                ui.add_space(4.0);
+                for (n, l) in self.logs.iter().enumerate() {
+                    if n > 0 {
+                        ui.add_space(style::ROW_GAP);
+                    }
+                    let key = log_key(&l.path);
+                    let toggled = w::select_row(
+                        ui,
+                        &t,
+                        RowView {
+                            name: &l.label,
+                            note: l.active.then_some("still growing"),
+                            size: l.size,
+                            checked: self.selected.contains(&key),
+                            enabled: true,
+                            locked: false,
+                            lock_note: None,
+                            details: Some(&l.path.to_string_lossy()),
+                            tint: t.caution,
+                        },
+                    );
+                    if toggled {
+                        fx.toggles.push(key);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Big files in Movies, Downloads and Desktop. Opt-in walk, report only:
+    /// each row can be shown in Finder, and nothing here is ever selectable.
+    fn big_files_section(&self, ui: &mut egui::Ui, fx: &mut Effects) {
+        let t = self.tokens;
+        ui.horizontal(|ui| {
+            style::section_label(ui, &t, "BIG FILES");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.big_scanning {
+                    ui.add(egui::Spinner::new().size(12.0).color(t.text_muted));
+                } else {
+                    let label = if self.big_requested {
+                        "Rescan"
+                    } else {
+                        "Find big files"
+                    };
+                    if ui.add(style::quiet_button(&t, label)).clicked() {
+                        fx.rescan_big = true;
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        style::group(ui, &t, |ui| {
+            if !self.big_requested {
+                ui.label(style::meta(
+                    &t,
+                    "Lists single files of 2 GB or more in Movies, Downloads and Desktop. \
+                     Report only — sweepmac never deletes them. macOS may ask to allow access.",
+                ));
+                return;
+            }
+            if self.big_scanning && self.big_files.is_empty() {
+                let msg: &str = if self.big_progress.is_empty() {
+                    "looking for big files…"
+                } else {
+                    &self.big_progress
+                };
+                ui.label(style::meta(&t, msg));
+                return;
+            }
+            if self.big_files.is_empty() {
+                ui.label(style::meta(&t, "No files of 2 GB or more."));
+                return;
+            }
+            for (n, f) in self.big_files.iter().take(20).enumerate() {
+                if n > 0 {
+                    ui.add_space(style::ROW_GAP);
+                }
+                let note = f.age_days.map(|age| match age {
+                    0 => "modified today".to_string(),
+                    1 => "modified yesterday".to_string(),
+                    n => format!("modified {n} days ago"),
+                });
+                if w::action_row(
+                    ui,
+                    &t,
+                    &f.label,
+                    note.as_deref(),
+                    f.size,
+                    Some(&f.path.to_string_lossy()),
+                    style::quiet_button(&t, "Show in Finder"),
+                    true,
+                ) {
+                    fx.reveal = Some(f.path.clone());
+                }
+            }
+            if self.big_files.len() > 20 {
+                ui.add_space(style::ROW_GAP);
+                ui.label(style::meta(
+                    &t,
+                    format!(
+                        "{} more — the largest are listed first",
+                        self.big_files.len() - 20
+                    ),
+                ));
+            }
+        });
+    }
+
+    /// Chat media: personal data, not a cache. Kept out of the shared selection
+    /// and cleared only through its own confirmation, like Docker volumes.
+    fn media_section(&self, ui: &mut egui::Ui, can_act: bool, fx: &mut Effects) {
+        let t = self.tokens;
+        let Some(m) = &self.whatsapp else { return };
+        w::collapsing_group(
+            ui,
+            &t,
+            w::GroupSpec {
+                id: "chat-media",
+                title: "Chat media",
+                count: 1,
+                bytes: m.size,
+                default_open: false,
+                tint: Some(t.danger),
+            },
+            |ui| {
+                ui.label(style::meta(
+                    &t,
+                    "Photos, videos, voice notes and documents WhatsApp downloaded to this Mac. \
+                     Your chats stay and your phone keeps its own copies, but old media may not \
+                     download to the Mac again. Never part of Review & Clean.",
+                ));
+                ui.add_space(8.0);
+                if w::action_row(
+                    ui,
+                    &t,
+                    m.label,
+                    None,
+                    m.size,
+                    Some(&m.path.to_string_lossy()),
+                    style::danger_button(&t, "Clear media…"),
+                    can_act,
+                ) {
+                    fx.request_media = true;
+                }
+            },
+        );
+    }
+
     /// 6. Irreversible cleanup — data-bearing, never bulk-selected.
     fn danger_section(&self, ui: &mut egui::Ui, can_act: bool, fx: &mut Effects) {
         let t = self.tokens;
@@ -2617,6 +3262,32 @@ impl App {
                         .size(style::T_META)
                         .color(t.text_secondary),
                 );
+                let has = |f: fn(&Job) -> bool| review.jobs.iter().any(f);
+                for (present, extra) in [
+                    (
+                        has(|j| matches!(j, Job::TruncateLog { .. })),
+                        "Runaway log files are emptied in place, not deleted: whatever writes \
+                         them keeps running, and their old contents are gone.",
+                    ),
+                    (
+                        has(|j| matches!(j, Job::OtherCache { .. })),
+                        "Other caches are outside sweepmac's catalogue: each folder is kept and \
+                         emptied.",
+                    ),
+                    (
+                        has(|j| matches!(j, Job::SimDevice { .. })),
+                        "Deleted simulator devices lose the apps and data installed in them.",
+                    ),
+                ] {
+                    if present {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(extra)
+                                .size(style::T_META)
+                                .color(t.text_secondary),
+                        );
+                    }
+                }
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     if ui.add(style::quiet_button(&t, "Cancel")).clicked() {
@@ -2659,8 +3330,42 @@ impl App {
         w::backdrop(ctx);
         let mut confirm = false;
         let mut cancel = false;
-        let Danger::DockerVolumes { names, total } = &danger;
-        egui::Window::new("Delete volumes permanently")
+        let (window, heading, body, lines, ack, button) = match &danger {
+            Danger::DockerVolumes { names, total } => (
+                "Delete volumes permanently",
+                format!(
+                    "Permanently delete {} volume{}",
+                    names.len(),
+                    w::plural(names.len())
+                ),
+                format!(
+                    "This destroys {} of container data — databases, uploads and anything else \
+                     written to these volumes. It cannot be undone, and nothing rebuilds it.",
+                    human(*total)
+                ),
+                names
+                    .iter()
+                    .map(|n| (n.clone(), None))
+                    .collect::<Vec<(String, Option<u64>)>>(),
+                "I understand this data cannot be recovered",
+                "Delete permanently",
+            ),
+            Danger::AppMedia { media } => (
+                "Clear chat media",
+                format!("Clear {}", media.label),
+                format!(
+                    "Deletes {} of photos, videos, voice notes and documents downloaded to this \
+                     Mac. Your chats stay, and your phone keeps its own copies, but old media may \
+                     not download to the Mac again. Quit {} first.",
+                    human(media.size),
+                    media.app
+                ),
+                vec![(short_home(&media.path), Some(media.size))],
+                "I understand the Mac's copies can't be restored",
+                "Clear media",
+            ),
+        };
+        egui::Window::new(window)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2674,33 +3379,23 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_max_width(390.0);
                 ui.label(
-                    RichText::new(format!(
-                        "Permanently delete {} volume{}",
-                        names.len(),
-                        w::plural(names.len())
-                    ))
-                    .size(17.0)
-                    .strong()
-                    .color(t.danger),
+                    RichText::new(heading.as_str())
+                        .size(17.0)
+                        .strong()
+                        .color(t.danger),
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!(
-                        "This destroys {} of container data — databases, uploads and anything else \
-                         written to these volumes. It cannot be undone, and nothing rebuilds it.",
-                        human(*total)
-                    ))
-                    .size(style::T_BODY)
-                    .color(t.text),
+                    RichText::new(body.as_str())
+                        .size(style::T_BODY)
+                        .color(t.text),
                 );
                 ui.add_space(10.0);
-                let lines: Vec<(String, Option<u64>)> =
-                    names.iter().map(|n| (n.clone(), None)).collect();
                 w::item_manifest(ui, &t, &lines);
                 ui.add_space(12.0);
                 ui.checkbox(
                     &mut self.danger_ack,
-                    RichText::new("I understand this data cannot be recovered")
+                    RichText::new(ack)
                         .size(style::T_META)
                         .color(t.text_secondary),
                 );
@@ -2710,10 +3405,8 @@ impl App {
                         cancel = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let resp = ui.add_enabled(
-                            self.danger_ack,
-                            style::danger_button(&t, "Delete permanently"),
-                        );
+                        let resp =
+                            ui.add_enabled(self.danger_ack, style::danger_button(&t, button));
                         if resp.clicked() {
                             confirm = true;
                         }

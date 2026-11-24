@@ -130,21 +130,34 @@ A single window, ordered by how risky each decision is:
    in blue and what your selection would add in green.
 2. **Recommended cleanup** — the regenerable caches a scan found, already
    selected. The list stays short; the rest fold into their group below.
-3. **Cache groups** — Developer / System / App caches, collapsed, each showing
+3. **Runaway log files** — shown open whenever a scan finds a log over 256 MB
+   in a home dotfolder or `~/Library/Application Support`. Never preselected.
+   A ticked log is emptied in place, not deleted, so whatever writes it keeps
+   running; "still growing" marks one written in the last 10 minutes.
+4. **Cache groups** — Developer / System / App caches, collapsed, each showing
    its item count and total. App caches are never preselected (they re-download).
-4. **Advanced developer cleanup** — collapsed: Docker build cache, unused
+   **Other caches** lists folders over 100 MB in `~/Library/Caches` and
+   `~/.cache` that the catalogue doesn't name — opt-in, emptied in place.
+5. **Advanced developer cleanup** — collapsed: Docker build cache, unused
    images, stopped containers and networks, plus the `node_modules` finder and
-   unavailable iOS simulators. Per-image removal has its own list, with in-use
-   images locked.
+   every iOS simulator device with its size and how long it has been unused
+   (**Select N unused 30+ days**; a booted device is locked). Per-image removal
+   has its own list, with in-use images locked.
 5. **Git worktrees & build caches** — collapsed and empty until you press
    **Scan repositories**. Each worktree shows its branch, its size split into
    build output vs. source, and a verdict. Build directories are ordinary
    selectable rows; a worktree verified safe gets its own **Remove worktree…**
    button; an unsafe one is shown read-only with the reason.
-6. **Irreversible cleanup** — a separate collapsed danger zone for Docker
+7. **Big files** — empty until you press **Find big files**: single files of
+   2 GB or more in Movies, Downloads and Desktop, each with **Show in Finder**.
+   Report only — sweepmac never deletes them.
+8. **Chat media** — WhatsApp's downloaded media. Never part of Review & Clean:
+   **Clear media…** opens its own confirmation, and refuses while WhatsApp is
+   running. Your chats stay and your phone keeps its own copies.
+9. **Irreversible cleanup** — a separate collapsed danger zone for Docker
    volumes, which hold real data. These are never included by Review & Clean or
    by any select-all, and deleting them needs its own confirmation.
-7. **Recent activity** — collapsed until something happens, then it opens with
+10. **Recent activity** — collapsed until something happens, then it opens with
    the result and the full output behind a details toggle.
 
 Rows have a checkbox and a size, not a button each. One persistent action bar at
@@ -166,6 +179,11 @@ sweepmac --clean --all        # also clean app caches (Brave/Spotify/Ableton —
 sweepmac --clean -c dev,xcode # clean only the given categories
 sweepmac --clean --docker     # also: docker builder/image prune -af
 sweepmac --clean --simulators # also: xcrun simctl delete unavailable
+sweepmac --clean --old-simulators [DAYS]  # delete simulator devices unused for DAYS (default 30)
+sweepmac --clean -c logs      # empty runaway log files (over 256 MB) in place
+sweepmac --clean -c other     # clear cache folders the catalogue doesn't name
+sweepmac -c big               # report files over 2 GB in Movies/Downloads/Desktop
+sweepmac --clean --whatsapp-media   # clear WhatsApp's downloaded media (asks separately)
 sweepmac --clean -y           # skip the confirmation prompt
 sweepmac -c git               # find git worktrees + their build dirs (opt-in)
 sweepmac --clean -c git       # delete those build dirs (regenerable)
@@ -181,17 +199,21 @@ sweepmac --help
 |----------|---------|
 | `system` | User logs + diagnostic reports (`~/Library/Logs`), Trash |
 | `macos`  | "Cleanup At Startup" temp staging |
-| `dev`    | Poetry, pip, uv, Yarn, pnpm (cache + store), npm, npx, Playwright, Puppeteer, Homebrew, Gradle, Maven, Cargo, Go build, JetBrains caches |
+| `dev`    | Poetry, pip, uv, Yarn, pnpm (cache + store), npm, npx, GitHub CLI, Swift Package Manager, Playwright, Puppeteer, Homebrew, Gradle, Maven, Cargo, Go build, JetBrains caches |
 | `xcode`  | DerivedData (build cache), iOS DeviceSupport symbols |
 | `git`    | Git worktrees and their regenerable build dirs *(opt-in — the only category that looks inside a repository)* |
 | `app`    | Chrome, Firefox, Edge, Arc, Brave, Slack, Discord, VS Code, Zoom, Notion, Figma, Telegram, Spotify, Ableton caches, ChatGPT Codex runtime *(opt-in — these re-download; apps you don't have scan as empty and are hidden)* |
 | `models` | Hugging Face downloaded models *(opt-in — each re-downloads, often GBs)* |
+| `logs`   | Log files over 256 MB in home dotfolders and `~/Library/Application Support`, emptied in place *(reported by every scan, cleaned only when asked)* |
+| `other`  | Folders over 100 MB in `~/Library/Caches` and `~/.cache` that no target names, emptied in place *(reported by every scan, cleaned only when asked)* |
+| `big`    | Files over 2 GB in Movies, Downloads and Desktop *(opt-in, report only — never deleted)* |
 
 `system`, `macos`, `dev`, and `xcode` are cleaned by default — note that
-includes **emptying the Trash**. `app`, `models` and `git` are opt-in via `--category` or
-`--all`, and you can narrow any run with `-c` (e.g. `-c dev,xcode` to leave
-Trash and logs alone). A bare `sweepmac` scan reports every cache but still
-does not walk repositories.
+includes **emptying the Trash**. `app`, `models`, `logs`, `other`, `git` and
+`big` are opt-in via `--category` or `--all`, and you can narrow any run with
+`-c` (e.g. `-c dev,xcode` to leave Trash and logs alone). A bare `sweepmac`
+scan — and a plain `--clean` — reports runaway logs and unlisted caches so they
+can't hide, but still does not walk repositories or personal folders.
 
 ## Extras
 
@@ -200,6 +222,11 @@ their own tooling (they need it):
 
 - `--docker` runs `docker builder prune -af` and `docker image prune -af`.
 - `--simulators` runs `xcrun simctl delete unavailable`.
+- `--old-simulators [DAYS]` runs `xcrun simctl delete <udid>` for each device
+  not booted in DAYS (default 30). Booted devices are never touched. The scan
+  lists every device with its size and idle time.
+- `--whatsapp-media` empties WhatsApp's `Message/Media` folder after its own
+  confirmation, and refuses while WhatsApp is running.
 
 > The Colima VM disk image (`~/.colima`) doesn't shrink just from pruning inside
 > it. To fully reclaim it when Docker is empty: `colima stop && colima delete`,

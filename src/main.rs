@@ -7,10 +7,13 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use sweepmac::{
-    app_data, clean_build_dir, clean_target, extras, find_git_repos, git_available, home, human,
-    persist_pty_limit, pty_status, raise_pty_limit, remove_worktree, run_docker_prune,
-    run_simctl_prune, scan, target_by_id, GitRepo, PtyLevel, Worktree, WorktreeKind,
-    ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES, TARGETS,
+    app_data, clean_build_dir, clean_target, clear_app_media, clear_other_cache, delete_simulator,
+    extras, find_big_files_with, find_git_repos, find_other_caches, find_runaway_logs,
+    git_available, home, human, persist_pty_limit, pty_status, raise_pty_limit, remove_worktree,
+    run_docker_prune, run_simctl_prune, scan, simulator_devices, target_by_id, truncate_log,
+    whatsapp_media, BigFile, GitRepo, LogFile, OtherCache, PtyLevel, SimDevice, Worktree,
+    WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES, OPT_IN_SCAN_CATEGORIES, SIM_IDLE_DAYS,
+    TARGETS,
 };
 
 const PTY_TARGET: u64 = 999;
@@ -20,6 +23,10 @@ struct Options {
     assume_yes: bool,
     docker: bool,
     simulators: bool,
+    /// Delete simulator devices unused for at least this many days.
+    old_simulators: Option<u64>,
+    /// Clear WhatsApp's downloaded media (its own confirmation).
+    whatsapp_media: bool,
     categories: Option<Vec<String>>, // None = use defaults
     all: bool,
     fix_pty: bool,
@@ -52,14 +59,20 @@ fn main() {
     } else if opts.clean {
         DEFAULT_CLEAN_CATEGORIES.to_vec()
     } else {
-        // A bare scan shows every cache, but still does not walk repositories:
-        // `git` is opt-in via `-c git` or `--all`.
+        // A bare scan shows every cache, but still does not walk repositories
+        // or personal folders: `git` and `big` are opt-in via `-c` or `--all`.
         ALL_CATEGORIES
             .iter()
             .copied()
-            .filter(|c| *c != "git")
+            .filter(|c| !OPT_IN_SCAN_CATEGORIES.contains(c))
             .collect()
     };
+    // Runaway logs and unlisted caches are always *reported* (unless the user
+    // narrowed the scan with -c), so a plain `--clean` still shows them. They
+    // are only *cleaned* when their category is asked for.
+    let report = |cat: &str| active.contains(&cat) || opts.categories.is_none();
+    let clean_logs = opts.clean && active.contains(&"logs");
+    let clean_other = opts.clean && active.contains(&"other");
 
     let rows = match scan(&active) {
         Ok(r) => r,
@@ -94,8 +107,27 @@ fn main() {
         );
     }
 
+    let logs = if report("logs") {
+        find_runaway_logs()
+    } else {
+        Vec::new()
+    };
+    print_logs(&logs, clean_logs);
+    let others = if report("other") {
+        find_other_caches()
+    } else {
+        Vec::new()
+    };
+    print_other(&others, clean_other);
+
     print_extras();
+    let sim_days = opts.old_simulators.unwrap_or(SIM_IDLE_DAYS);
+    let sims = simulator_devices();
+    print_sim_devices(&sims, sim_days);
     print_app_data();
+    if active.contains(&"big") {
+        print_big(&find_big_files_with(&mut |_| {}));
+    }
     print_pty();
 
     if !opts.clean {
@@ -106,21 +138,64 @@ fn main() {
     }
 
     // --- Clean mode ---
+    let logs_bytes: u64 = if clean_logs {
+        logs.iter().map(|l| l.size).sum()
+    } else {
+        0
+    };
+    let other_bytes: u64 = if clean_other {
+        others.iter().map(|o| o.size).sum()
+    } else {
+        0
+    };
+    let old_sims: Vec<&SimDevice> = if opts.old_simulators.is_some() {
+        sims.iter()
+            .filter(|d| !d.booted() && d.idle_days.is_some_and(|n| n >= sim_days))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let media = if opts.whatsapp_media {
+        whatsapp_media().filter(|m| m.size > 0)
+    } else {
+        None
+    };
+
     let nonempty = rows.iter().filter(|r| r.size > 0).count();
-    if nonempty == 0 && git_build == 0 && !opts.docker && !opts.simulators {
+    if nonempty == 0
+        && git_build == 0
+        && logs_bytes == 0
+        && other_bytes == 0
+        && old_sims.is_empty()
+        && media.is_none()
+        && !opts.docker
+        && !opts.simulators
+    {
         println!("\n  Nothing to clean — caches are already empty.\n");
         return;
     }
 
-    println!(
-        "\n  About to clean {nonempty} location(s), reclaiming ~{}.",
-        human(total)
-    );
+    if nonempty > 0 {
+        println!(
+            "\n  About to clean {nonempty} location(s), reclaiming ~{}.",
+            human(total)
+        );
+    } else {
+        println!("\n  About to clean:");
+    }
     if opts.docker {
         println!("  + prune Docker build cache and unused images");
     }
     if opts.simulators {
         println!("  + delete unavailable iOS simulators");
+    }
+    if !old_sims.is_empty() {
+        let bytes: u64 = old_sims.iter().map(|d| d.size).sum();
+        println!(
+            "  + delete {} simulator device(s) unused for {sim_days}+ days ({})",
+            old_sims.len(),
+            human(bytes)
+        );
     }
     if git_build > 0 {
         println!(
@@ -129,11 +204,35 @@ fn main() {
             repos.len()
         );
     }
+    if logs_bytes > 0 {
+        println!(
+            "  + empty {} runaway log file(s) in place ({})",
+            logs.len(),
+            human(logs_bytes)
+        );
+    }
+    if other_bytes > 0 {
+        println!(
+            "  + clear {} unlisted cache folder(s) ({})",
+            others.len(),
+            human(other_bytes)
+        );
+    }
 
     if !opts.assume_yes && !confirm("\n  Proceed? [y/N] ") {
         println!("  Aborted. Nothing was deleted.\n");
         return;
     }
+
+    // WhatsApp media is personal data, not a cache: it gets its own question,
+    // asked before anything runs so the answer can't be lost in the output.
+    let media = media.filter(|m| {
+        println!(
+            "\n  WhatsApp media: {} of photos, videos, voice notes and documents\n  downloaded to this Mac. Your chats stay, and your phone keeps its own\n  copies — but old media may not download to the Mac again.",
+            human(m.size)
+        );
+        opts.assume_yes || confirm("  Clear WhatsApp media too? [y/N] ")
+    });
 
     let mut freed: u64 = 0;
     for row in &rows {
@@ -168,14 +267,183 @@ fn main() {
         }
     }
 
+    if clean_logs {
+        for l in &logs {
+            match truncate_log(&l.path) {
+                Ok(()) => {
+                    freed += l.size;
+                    println!("  ✓ emptied {:<24} ({})", l.label, human(l.size));
+                }
+                Err(e) => eprintln!("  ✗ {:<24} {}", l.label, e),
+            }
+        }
+    }
+
+    if clean_other {
+        for o in &others {
+            match clear_other_cache(&o.path) {
+                Ok(()) => {
+                    freed += o.size;
+                    println!("  ✓ cleared {:<24} ({})", o.label, human(o.size));
+                }
+                Err(e) => eprintln!("  ✗ {:<24} {}", o.label, e),
+            }
+        }
+    }
+
     if opts.docker {
         println!("\n  Pruning Docker…\n{}", indent(&run_docker_prune()));
     }
     if opts.simulators {
         println!("\n  {}", run_simctl_prune());
     }
+    for d in &old_sims {
+        match delete_simulator(&d.udid) {
+            Ok(_) => {
+                freed += d.size;
+                println!(
+                    "  ✓ deleted simulator {} ({}, {})",
+                    d.name,
+                    d.runtime,
+                    human(d.size)
+                );
+            }
+            Err(e) => eprintln!("  ✗ simulator {}: {e}", d.name),
+        }
+    }
+    if let Some(m) = &media {
+        match clear_app_media(m) {
+            Ok(()) => {
+                freed += m.size;
+                println!("  ✓ cleared {:<24} ({})", m.label, human(m.size));
+            }
+            Err(e) => eprintln!("  ✗ {:<24} {e}", m.label),
+        }
+    }
 
-    println!("\n  Done. Reclaimed ~{} from caches.\n", human(freed));
+    println!("\n  Done. Reclaimed ~{}.\n", human(freed));
+}
+
+/// Runaway logs: big, and often still being written to.
+fn print_logs(logs: &[LogFile], cleaning: bool) {
+    if logs.is_empty() {
+        return;
+    }
+    let bytes: u64 = logs.iter().map(|l| l.size).sum();
+    println!("\n  Runaway log files ({}):", human(bytes));
+    for l in logs.iter().take(12) {
+        let note = if l.active { "  still growing" } else { "" };
+        println!(
+            "  • {:<40} {:>9}{note}",
+            truncate_left(&l.label, 40),
+            human(l.size)
+        );
+    }
+    if logs.len() > 12 {
+        println!("    ({} more)", logs.len() - 12);
+    }
+    if logs.iter().any(|l| l.active) {
+        println!(
+            "    \"still growing\" means a running process writes it: it refills unless\n    that process's log level or rotation is fixed."
+        );
+    }
+    if !cleaning {
+        println!("    └ empty them in place (not deleted): sweepmac --clean -c logs");
+    }
+}
+
+/// Cache folders sweepmac has no entry for.
+fn print_other(others: &[OtherCache], cleaning: bool) {
+    if others.is_empty() {
+        return;
+    }
+    let bytes: u64 = others.iter().map(|o| o.size).sum();
+    println!(
+        "\n  Other caches — not in sweepmac's catalogue ({}):",
+        human(bytes)
+    );
+    for o in others.iter().take(15) {
+        println!(
+            "  • {:<40} {:>9}",
+            truncate_left(&o.label, 40),
+            human(o.size)
+        );
+    }
+    if others.len() > 15 {
+        println!("    ({} more)", others.len() - 15);
+    }
+    if !cleaning {
+        println!("    └ most rebuild themselves; check the names, then: sweepmac --clean -c other");
+    }
+}
+
+/// Every simulator device, with how long it has been idle.
+fn print_sim_devices(devs: &[SimDevice], days: u64) {
+    let shown: Vec<&SimDevice> = devs.iter().filter(|d| d.size > 0).collect();
+    if shown.is_empty() {
+        return;
+    }
+    println!("\n  iOS simulator devices:");
+    for d in shown.iter().take(12) {
+        let when = if d.booted() {
+            "booted now".to_string()
+        } else if !d.available {
+            "unavailable".to_string()
+        } else {
+            match d.idle_days {
+                Some(0) => "used today".to_string(),
+                Some(n) => format!("unused {n}d"),
+                None => "never used".to_string(),
+            }
+        };
+        let name = format!("{} ({})", d.name, d.runtime);
+        println!(
+            "  • {:<34} {:>9}  {when}",
+            truncate(&name, 34),
+            human(d.size)
+        );
+    }
+    if shown.len() > 12 {
+        println!("    ({} more)", shown.len() - 12);
+    }
+    let idle: Vec<&&SimDevice> = shown
+        .iter()
+        .filter(|d| !d.booted() && d.idle_days.is_some_and(|n| n >= days))
+        .collect();
+    if !idle.is_empty() {
+        let bytes: u64 = idle.iter().map(|d| d.size).sum();
+        println!(
+            "    └ {} unused for {days}+ days ({}): sweepmac --clean --old-simulators [DAYS]",
+            idle.len(),
+            human(bytes)
+        );
+    }
+}
+
+/// Large single files in personal folders. Never deleted by sweepmac.
+fn print_big(files: &[BigFile]) {
+    if files.is_empty() {
+        println!("\n  Big files: none of 2 GB or more in Movies, Downloads or Desktop.");
+        return;
+    }
+    println!("\n  Big files (report only — sweepmac never deletes these):");
+    for f in files.iter().take(20) {
+        let age = f
+            .age_days
+            .map(|d| match d {
+                0 => "  today".to_string(),
+                n => format!("  {n}d old"),
+            })
+            .unwrap_or_default();
+        println!(
+            "  • {:<40} {:>9}{age}",
+            truncate_left(&f.label, 40),
+            human(f.size)
+        );
+    }
+    if files.len() > 20 {
+        println!("    ({} more)", files.len() - 20);
+    }
 }
 
 fn print_table(rows: &[sweepmac::ScanRow]) {
@@ -336,7 +604,7 @@ fn print_extras() {
     for (label, _p, size) in extras {
         println!("  • {:<34} {:>9}", label, human(size));
     }
-    println!("    └ Docker build cache/images: --docker · old simulators: --simulators");
+    println!("    └ Docker build cache/images: --docker · unavailable simulators: --simulators");
 }
 
 /// Large app data sweepmac never deletes — where the space is and how to
@@ -466,6 +734,8 @@ fn parse_args() -> Result<Options, i32> {
         assume_yes: false,
         docker: false,
         simulators: false,
+        old_simulators: None,
+        whatsapp_media: false,
         categories: None,
         all: false,
         fix_pty: false,
@@ -488,6 +758,15 @@ fn parse_args() -> Result<Options, i32> {
             "-y" | "--yes" => opts.assume_yes = true,
             "--docker" => opts.docker = true,
             "--simulators" => opts.simulators = true,
+            "--old-simulators" => {
+                // Optional day count: `--old-simulators 60`.
+                let days = args.get(i + 1).and_then(|a| a.parse::<u64>().ok());
+                if days.is_some() {
+                    i += 1;
+                }
+                opts.old_simulators = Some(days.unwrap_or(SIM_IDLE_DAYS));
+            }
+            "--whatsapp-media" => opts.whatsapp_media = true,
             "--all" => opts.all = true,
             "--remove-worktree" => {
                 i += 1;
@@ -545,6 +824,16 @@ USAGE:
     sweepmac --clean -c dev,xcode   Clean only the given categories
     sweepmac --clean --docker       Also prune Docker build cache + images
     sweepmac --clean --simulators   Also delete unavailable iOS simulators
+    sweepmac --clean --old-simulators [DAYS]
+                                    Delete simulator devices unused for DAYS
+                                    (default {sim_days}); booted ones are kept
+    sweepmac --clean -c logs        Empty runaway log files in place
+    sweepmac --clean -c other       Clear cache folders not in the catalogue
+    sweepmac -c big                 Report files over 2 GB in Movies,
+                                    Downloads and Desktop (never deleted)
+    sweepmac --clean --whatsapp-media
+                                    Clear WhatsApp's downloaded media (asks
+                                    separately; your phone keeps its copy)
     sweepmac -c git                 Find git worktrees + their build dirs
     sweepmac --clean -c git         Delete those build dirs (regenerable)
     sweepmac --remove-worktree <p>  Remove one SAFE worktree (archives it first)
@@ -558,6 +847,9 @@ OPTIONS:
     -y, --yes              Skip the confirmation prompt
         --docker           Run `docker builder/image prune -af`
         --simulators       Run `xcrun simctl delete unavailable`
+        --old-simulators [DAYS]
+                           `xcrun simctl delete` each device unused for DAYS
+        --whatsapp-media   Clear WhatsApp media (refuses while WhatsApp runs)
         --remove-worktree <path>
                            Remove a single SAFE git worktree. Tags its tip as
                            archive/<branch> first, so no commit is ever lost.
@@ -567,13 +859,26 @@ OPTIONS:
 CATEGORIES:",
         defaults = DEFAULT_CLEAN_CATEGORIES.join(", "),
         cats = ALL_CATEGORIES.join(", "),
+        sim_days = SIM_IDLE_DAYS,
     );
     for (cat, ids) in by_cat {
         println!("    {cat:<8} {}", ids.join(", "));
     }
     println!(
+        "    {:<8} log files over 256 MB, emptied in place (reported by default)",
+        "logs"
+    );
+    println!(
+        "    {:<8} cache folders the catalogue doesn't name (reported by default)",
+        "other"
+    );
+    println!(
         "    {:<8} git worktrees + regenerable build dirs (opt-in)",
         "git"
+    );
+    println!(
+        "    {:<8} files over 2 GB in Movies/Downloads/Desktop, report only (opt-in)",
+        "big"
     );
     println!(
         "\nSafe by default: only regenerable caches are touched, and nothing is\ndeleted without --clean. App caches, ML models and the git category are opt-in, and\nrepositories are only looked at when you ask for `-c git` (or --all).\nEven then, --clean only deletes regenerable build dirs; removing a worktree\nis always one explicit --remove-worktree at a time, and only when sweepmac\nhas verified its content is already on the default branch.\n"
