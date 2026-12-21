@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.2 — 2026-12-21
 
 - The Unity editors row no longer suggests uninstalling unused versions when
   only one editor is installed: it says it is your only editor and offers
