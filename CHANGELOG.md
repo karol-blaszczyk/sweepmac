@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.3 — 2026-12-21
 
 - Clicking **Open sweepmac** or a warning in the menu bar brings the window
   it already opened to the front instead of starting another one. Each click
