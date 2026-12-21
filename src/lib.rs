@@ -122,6 +122,47 @@ pub struct Target {
     /// If true, delete the directory's *contents* but keep the directory itself
     /// (some tools expect the folder to exist). If false, remove the whole path.
     pub clear_contents: bool,
+    /// When non-empty, only these subfolders of `rel` are measured and
+    /// cleaned; anything else in `rel` is left alone (e.g. Poetry keeps its
+    /// virtualenvs next to its caches).
+    pub parts: &'static [&'static str],
+    /// What the user must do after cleaning, shown next to the target.
+    /// Empty when nothing is needed.
+    pub note: &'static str,
+}
+
+impl Target {
+    /// The paths (relative to `$HOME`) this target owns: `rel` itself, or
+    /// `rel/<part>` for each of its `parts`.
+    pub fn claimed_rels(&self) -> Vec<String> {
+        if self.parts.is_empty() {
+            vec![self.rel.to_string()]
+        } else {
+            self.parts
+                .iter()
+                .map(|p| format!("{}/{p}", self.rel))
+                .collect()
+        }
+    }
+
+    /// Size on disk of what this target would clean under `path` (its
+    /// resolved `rel`).
+    pub fn measure(&self, path: &Path) -> u64 {
+        if self.parts.is_empty() {
+            if path.exists() {
+                dir_size(path)
+            } else {
+                0
+            }
+        } else {
+            self.parts
+                .iter()
+                .map(|p| path.join(p))
+                .filter(|p| p.exists())
+                .map(|p| dir_size(&p))
+                .sum()
+        }
+    }
 }
 
 /// The catalogue of known-safe, regenerable caches.
@@ -136,6 +177,8 @@ pub const TARGETS: &[Target] = &[
         desc: "User logs + diagnostic reports",
         rel: "Library/Logs",
         clear_contents: true,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "trash",
@@ -143,6 +186,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Trash (empty it)",
         rel: ".Trash",
         clear_contents: true,
+        parts: &[],
+        note: "",
     },
     // --- macOS temp staging ---
     Target {
@@ -151,14 +196,20 @@ pub const TARGETS: &[Target] = &[
         desc: "macOS \"Cleanup At Startup\" temp staging",
         rel: "Library/Caches/Cleanup At Startup",
         clear_contents: true,
+        parts: &[],
+        note: "",
     },
     // --- Dev / package-manager caches ---
     Target {
+        // Only the download caches. Poetry also parks each project's
+        // virtualenv in this folder; those are `poetry-venvs`, opt-in.
         id: "poetry",
         category: "dev",
         desc: "Python Poetry package cache",
         rel: "Library/Caches/pypoetry",
         clear_contents: false,
+        parts: &["cache", "artifacts"],
+        note: "",
     },
     Target {
         id: "pip",
@@ -166,6 +217,8 @@ pub const TARGETS: &[Target] = &[
         desc: "pip download cache",
         rel: "Library/Caches/pip",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "yarn",
@@ -173,6 +226,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Yarn package cache",
         rel: "Library/Caches/Yarn",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "pnpm",
@@ -180,6 +235,8 @@ pub const TARGETS: &[Target] = &[
         desc: "pnpm metadata cache",
         rel: "Library/Caches/pnpm",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         // pnpm's default content-addressable store on macOS. Projects hold
@@ -189,6 +246,8 @@ pub const TARGETS: &[Target] = &[
         desc: "pnpm package store",
         rel: "Library/pnpm/store",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "uv",
@@ -196,6 +255,8 @@ pub const TARGETS: &[Target] = &[
         desc: "uv Python package cache",
         rel: ".cache/uv",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "puppeteer",
@@ -203,6 +264,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Puppeteer browser cache",
         rel: ".cache/puppeteer",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "playwright",
@@ -210,6 +273,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Playwright browser cache",
         rel: "Library/Caches/ms-playwright",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "homebrew",
@@ -217,6 +282,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Homebrew download cache",
         rel: "Library/Caches/Homebrew",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "npm",
@@ -224,6 +291,8 @@ pub const TARGETS: &[Target] = &[
         desc: "npm cache",
         rel: ".npm/_cacache",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "npx",
@@ -231,6 +300,8 @@ pub const TARGETS: &[Target] = &[
         desc: "npx package cache",
         rel: ".npm/_npx",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         // GitHub CLI: downloaded Actions run logs (`gh run view --log`) and
@@ -240,6 +311,8 @@ pub const TARGETS: &[Target] = &[
         desc: "GitHub CLI cache (run logs)",
         rel: ".cache/gh",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "swiftpm",
@@ -247,6 +320,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Swift Package Manager cache",
         rel: "Library/Caches/org.swift.swiftpm",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "gradle",
@@ -254,6 +329,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Gradle build cache",
         rel: ".gradle/caches",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "maven",
@@ -261,6 +338,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Maven local repository",
         rel: ".m2/repository",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "cargo",
@@ -268,6 +347,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Cargo registry download cache",
         rel: ".cargo/registry/cache",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "go-build",
@@ -275,6 +356,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Go build cache",
         rel: "Library/Caches/go-build",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "jetbrains",
@@ -282,6 +365,8 @@ pub const TARGETS: &[Target] = &[
         desc: "JetBrains IDE caches",
         rel: "Library/Caches/JetBrains",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     // --- Xcode ---
     Target {
@@ -290,6 +375,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Xcode DerivedData (build cache)",
         rel: "Library/Developer/Xcode/DerivedData",
         clear_contents: true,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "devicesupport",
@@ -297,6 +384,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Xcode iOS DeviceSupport",
         rel: "Library/Developer/Xcode/iOS DeviceSupport",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     // --- App caches (opt-in: these re-download). Apps that aren't installed
     // simply have no cache dir — they scan as 0 and the front-ends hide them.
@@ -306,6 +395,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Google Chrome cache",
         rel: "Library/Caches/Google/Chrome",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "firefox",
@@ -313,6 +404,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Firefox cache",
         rel: "Library/Caches/Firefox",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "edge",
@@ -320,6 +413,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Microsoft Edge cache",
         rel: "Library/Caches/Microsoft Edge",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "arc",
@@ -327,6 +422,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Arc browser cache",
         rel: "Library/Caches/company.thebrowser.Browser",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "slack",
@@ -334,6 +431,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Slack cache",
         rel: "Library/Caches/com.tinyspeck.slackmacgap",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "discord",
@@ -341,6 +440,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Discord cache",
         rel: "Library/Caches/com.hnc.Discord",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "vscode",
@@ -348,6 +449,8 @@ pub const TARGETS: &[Target] = &[
         desc: "VS Code cache",
         rel: "Library/Caches/com.microsoft.VSCode",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "zoom",
@@ -355,6 +458,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Zoom cache",
         rel: "Library/Caches/us.zoom.xos",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "notion",
@@ -362,6 +467,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Notion cache",
         rel: "Library/Caches/notion.id",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "figma",
@@ -369,6 +476,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Figma cache",
         rel: "Library/Caches/com.figma.Desktop",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "telegram",
@@ -376,6 +485,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Telegram media cache",
         rel: "Library/Caches/ru.keepcoder.Telegram",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "brave",
@@ -383,6 +494,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Brave browser cache",
         rel: "Library/Caches/BraveSoftware",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "spotify",
@@ -390,6 +503,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Spotify cache",
         rel: "Library/Caches/com.spotify.client",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         id: "ableton",
@@ -397,6 +512,8 @@ pub const TARGETS: &[Target] = &[
         desc: "Ableton Live cache",
         rel: "Library/Caches/Ableton",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     Target {
         // The ChatGPT app's bundled Codex runtime (Python, Node, plugins).
@@ -406,6 +523,8 @@ pub const TARGETS: &[Target] = &[
         desc: "ChatGPT Codex runtime",
         rel: ".cache/codex-runtimes",
         clear_contents: false,
+        parts: &[],
+        note: "",
     },
     // --- Downloaded ML models (opt-in: each one can be GBs to re-download) ---
     Target {
@@ -414,6 +533,18 @@ pub const TARGETS: &[Target] = &[
         desc: "Hugging Face downloaded models",
         rel: ".cache/huggingface/hub",
         clear_contents: true,
+        parts: &[],
+        note: "",
+    },
+    // --- Environments (opt-in: rebuilt, but each project must reinstall) ---
+    Target {
+        id: "poetry-venvs",
+        category: "envs",
+        desc: "Poetry virtualenvs",
+        rel: "Library/Caches/pypoetry/virtualenvs",
+        clear_contents: false,
+        parts: &[],
+        note: "each project needs `poetry install` afterwards",
     },
 ];
 
@@ -423,7 +554,9 @@ pub const DEFAULT_CLEAN_CATEGORIES: &[&str] = &["system", "macos", "dev", "xcode
 /// Every category, in display order.
 ///
 /// `models` is opt-in like `app`: models re-download, but slowly and at GB
-/// scale, so clearing them must be asked for.
+/// scale, so clearing them must be asked for. `envs` (project virtualenvs) is
+/// opt-in too, and not even `--all` includes it (see
+/// [`EXPLICIT_ONLY_CATEGORIES`]).
 ///
 /// `logs`, `other`, `git` and `big` have no `TARGETS` entries — they are
 /// discovery categories (see [`DISCOVERY_CATEGORIES`]), handled by
@@ -433,8 +566,13 @@ pub const DEFAULT_CLEAN_CATEGORIES: &[&str] = &["system", "macos", "dev", "xcode
 /// `big` are not even scanned unless asked: walking repositories and personal
 /// folders is a departure from the default promise.
 pub const ALL_CATEGORIES: &[&str] = &[
-    "system", "macos", "dev", "xcode", "app", "models", "logs", "other", "git", "big",
+    "system", "macos", "dev", "xcode", "app", "models", "envs", "logs", "other", "git", "big",
 ];
+
+/// Categories `--all` leaves out: they hold project environments, not caches,
+/// so cleaning them is always one explicit `-c` away. The GUI never preselects
+/// them either.
+pub const EXPLICIT_ONLY_CATEGORIES: &[&str] = &["envs"];
 
 /// Discovery categories: found by walking the disk rather than listed in
 /// `TARGETS`. `logs` and `other` are cheap and shown in every scan; `git` and
@@ -483,7 +621,7 @@ pub fn scan_with(
     for (done, t) in targets.into_iter().enumerate() {
         on_progress(done, total, t.desc);
         let path = home.join(t.rel);
-        let size = if path.exists() { dir_size(&path) } else { 0 };
+        let size = t.measure(&path);
         rows.push(ScanRow {
             id: t.id,
             category: t.category,
@@ -1447,8 +1585,30 @@ fn dir_size_inner(path: &Path, seen: &mut std::collections::HashSet<(u64, u64)>)
     total
 }
 
-/// Delete a target according to its `clear_contents` policy.
-pub fn clean_target(t: &Target, path: &Path) -> io::Result<()> {
+/// Clean a target and return the bytes left behind: 0 when its files were
+/// removed, or what a tool's own prune chose to keep (`uv cache prune` keeps
+/// what installed environments still use). Callers report
+/// `size - left` as freed.
+pub fn clean_target(t: &Target, path: &Path) -> io::Result<u64> {
+    if t.id == "uv" {
+        return clean_uv_cache(path, uv_bin().as_deref());
+    }
+    remove_target_files(t, path).map(|()| 0)
+}
+
+/// Delete a target's files according to its `parts` / `clear_contents` policy.
+fn remove_target_files(t: &Target, path: &Path) -> io::Result<()> {
+    if !t.parts.is_empty() {
+        for part in t.parts {
+            let sub = path.join(part);
+            if sub.is_dir() {
+                fs::remove_dir_all(&sub)?;
+            } else if sub.exists() {
+                fs::remove_file(&sub)?;
+            }
+        }
+        return Ok(());
+    }
     if t.clear_contents {
         if !path.exists() {
             return Ok(());
@@ -1469,6 +1629,53 @@ pub fn clean_target(t: &Target, path: &Path) -> io::Result<()> {
         fs::remove_file(path)
     } else {
         Ok(())
+    }
+}
+
+/// How long `uv cache prune` may run. It waits on uv's cache lock, so a
+/// long agent run holding the cache must not hang a clean forever.
+const UV_PRUNE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Find the `uv` binary: `$PATH` first, then the usual install folders a
+/// Finder-launched app's minimal PATH lacks (Homebrew, uv's own installer in
+/// `~/.local/bin`, cargo).
+pub fn uv_bin() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.extend(EXTRA_BIN_DIRS.iter().map(PathBuf::from));
+    if let Ok(h) = home() {
+        dirs.push(h.join(".local/bin"));
+        dirs.push(h.join(".cargo/bin"));
+    }
+    dirs.into_iter().map(|d| d.join("uv")).find(|p| p.is_file())
+}
+
+/// Clean the uv cache at `path`. With a `uv` binary, run
+/// `uv cache prune --cache-dir <path>`, which removes only entries no
+/// environment uses, and return what it kept. Without one, delete the folder
+/// like any other cache. A prune that fails or times out is an error, not a
+/// silent fallback: uv may be mid-install against that cache.
+pub fn clean_uv_cache(path: &Path, uv: Option<&Path>) -> io::Result<u64> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let Some(uv) = uv else {
+        fs::remove_dir_all(path)?;
+        return Ok(0);
+    };
+    let mut cmd = Command::new(uv);
+    cmd.args(["cache", "prune", "--cache-dir"]).arg(path);
+    match output_with_timeout(&mut cmd, UV_PRUNE_TIMEOUT) {
+        Some(out) if out.status.success() => Ok(if path.exists() { dir_size(path) } else { 0 }),
+        Some(out) => Err(io::Error::other(format!(
+            "`uv cache prune` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))),
+        None => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "`uv cache prune` did not finish (timed out, or could not start)",
+        )),
     }
 }
 
@@ -1546,6 +1753,20 @@ pub const APP_DATA: &[(&str, &str, &str)] = &[
         "Docker Desktop VM",
         "Library/Containers/com.docker.docker",
         "Docker Desktop → Troubleshoot → Clean / Purge data",
+    ),
+    (
+        // Codex's conversation logs (`rollout-*.jsonl.zst`), one per thread.
+        "Codex chat history",
+        ".codex/sessions",
+        "your Codex conversations; archive or delete old threads in Codex",
+    ),
+    (
+        // Per-thread working folders (`YYYY/MM/DD/<thread id>/`) holding
+        // whatever a Codex thread built — projects, builds, images. That is
+        // the user's work, not a cache, so it is never cleaned here.
+        "Codex thread workspaces",
+        ".codex/visualizations",
+        "files Codex threads made, by date/thread id; keep your work, delete old folders",
     ),
     (
         "Unity editors",
@@ -1999,6 +2220,246 @@ pub fn disk_free() -> Option<(u64, u64)> {
     Some((avail_kb * 1024, total_kb * 1024))
 }
 
+// --- Thresholds ------------------------------------------------------------
+//
+// Caches refill between runs (on one Mac, ~/.cache/uv went from 3 GB to 30 GB
+// in two weeks of agent runs). sweepmac can't clean what nobody runs it for,
+// so every front-end flags a cache that has outgrown its limit, and a disk
+// that is running out, and points at the review step. Nothing here deletes.
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Per-target size limits, `(target id, bytes)`. A target over its limit is
+/// flagged by every scan.
+pub const SIZE_THRESHOLDS: &[(&str, u64)] = &[("uv", 5 * GIB)];
+
+/// Free space on the data volume below which every scan warns.
+pub const LOW_FREE_SPACE_BYTES: u64 = 15 * GIB;
+
+/// A threshold a scan found crossed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Warning {
+    /// Free space is below [`LOW_FREE_SPACE_BYTES`].
+    LowFreeSpace { free: u64, limit: u64 },
+    /// A target is over its [`SIZE_THRESHOLDS`] limit.
+    TargetOver {
+        id: &'static str,
+        desc: &'static str,
+        size: u64,
+        limit: u64,
+    },
+}
+
+impl Warning {
+    /// One line for a report, a banner or a menu item.
+    pub fn message(&self) -> String {
+        match self {
+            Warning::LowFreeSpace { free, limit } => {
+                format!("Only {} free (below {})", human(*free), human(*limit))
+            }
+            Warning::TargetOver {
+                desc, size, limit, ..
+            } => format!("{desc} is {} (over {})", human(*size), human(*limit)),
+        }
+    }
+}
+
+/// The thresholds crossed by measured target sizes `(id, bytes)` and the
+/// free space on disk (`None` when unknown). Low space comes first, then
+/// oversized targets, largest first.
+pub fn threshold_warnings<'a>(
+    sizes: impl IntoIterator<Item = (&'a str, u64)>,
+    free: Option<u64>,
+) -> Vec<Warning> {
+    let mut out = Vec::new();
+    if let Some(free) = free.filter(|&f| f < LOW_FREE_SPACE_BYTES) {
+        out.push(Warning::LowFreeSpace {
+            free,
+            limit: LOW_FREE_SPACE_BYTES,
+        });
+    }
+    let mut over: Vec<Warning> = sizes
+        .into_iter()
+        .filter_map(|(id, size)| {
+            let &(_, limit) = SIZE_THRESHOLDS.iter().find(|(t, _)| *t == id)?;
+            let t = target_by_id(id)?;
+            (size > limit).then_some(Warning::TargetOver {
+                id: t.id,
+                desc: t.desc,
+                size,
+                limit,
+            })
+        })
+        .collect();
+    over.sort_by_key(|w| match w {
+        Warning::TargetOver { size, .. } => std::cmp::Reverse(*size),
+        Warning::LowFreeSpace { .. } => std::cmp::Reverse(u64::MAX),
+    });
+    out.extend(over);
+    out
+}
+
+// --- Weekly check (LaunchAgent) ---------------------------------------------
+//
+// Opt-in. The agent runs `sweepmac check --notify` once a week: it measures,
+// and posts a notification if a threshold is crossed. It never deletes —
+// cleaning stays behind a review, as everywhere else.
+
+/// launchd label of the weekly check, also its plist's file name.
+pub const LAUNCH_AGENT_LABEL: &str = "dev.sweepmac.check";
+
+/// Where the weekly check's plist lives under `home`.
+pub fn launch_agent_path(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents")
+        .join(format!("{LAUNCH_AGENT_LABEL}.plist"))
+}
+
+/// The path to put in the plist for `exe`. A Homebrew install runs from a
+/// versioned `Cellar/sweepmac/<version>/bin` folder that the next upgrade
+/// deletes, so point at the stable `<prefix>/bin` link instead.
+pub fn stable_exe_path(exe: &Path) -> PathBuf {
+    let s = exe.to_string_lossy();
+    if let Some(i) = s.find("/Cellar/") {
+        if let Some(name) = exe.file_name() {
+            return Path::new(&s[..i]).join("bin").join(name);
+        }
+    }
+    exe.to_path_buf()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// The weekly check's plist: Mondays at 10:00, `<exe> check --notify`. A Mac
+/// asleep at that time runs it on wake (launchd's calendar semantics).
+pub fn launch_agent_plist(exe: &Path) -> String {
+    let exe = xml_escape(&exe.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>check</string>
+        <string>--notify</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>1</integer>
+        <key>Hour</key>
+        <integer>10</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Write the weekly check's plist under `home` and return its path. Does not
+/// load it; see [`install_launch_agent`].
+pub fn write_launch_agent(home: &Path, exe: &Path) -> io::Result<PathBuf> {
+    let path = launch_agent_path(home);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&path, launch_agent_plist(&stable_exe_path(exe)))?;
+    Ok(path)
+}
+
+fn launchctl_domain() -> String {
+    // `id -u` keeps the crate free of a libc dependency for getuid().
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    format!("gui/{uid}")
+}
+
+/// Install and load the weekly check for the current user, running `exe`.
+/// Re-installing replaces the old one.
+pub fn install_launch_agent(exe: &Path) -> Result<PathBuf, String> {
+    let home = home().map_err(|e| e.to_string())?;
+    let path = launch_agent_path(&home);
+    let domain = launchctl_domain();
+    // Unload an older copy first; bootstrap refuses a label that is loaded.
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("{domain}/{LAUNCH_AGENT_LABEL}")])
+        .output();
+    write_launch_agent(&home, exe).map_err(|e| e.to_string())?;
+    let out = Command::new("launchctl")
+        .args(["bootstrap", &domain])
+        .arg(&path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "launchctl bootstrap failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Unload and delete the weekly check. Returns false when none was installed.
+pub fn uninstall_launch_agent() -> Result<bool, String> {
+    let home = home().map_err(|e| e.to_string())?;
+    let path = launch_agent_path(&home);
+    let _ = Command::new("launchctl")
+        .args([
+            "bootout",
+            &format!("{}/{LAUNCH_AGENT_LABEL}", launchctl_domain()),
+        ])
+        .output();
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// True when the weekly check's plist is installed under `home`.
+pub fn launch_agent_installed(home: &Path) -> bool {
+    launch_agent_path(home).is_file()
+}
+
+/// Post a macOS notification (via `osascript`, so the CLI stays dependency
+/// free).
+pub fn notify(title: &str, body: &str) -> Result<(), String> {
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        q(body),
+        q(title)
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
 /// Severity of the pseudo-terminal (pty) node situation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PtyLevel {
@@ -2355,7 +2816,8 @@ pub fn find_other_caches() -> Vec<OtherCache> {
 
 /// [`find_other_caches`] under an explicit home, with the threshold passed in.
 pub fn find_other_caches_in(home: &Path, min_bytes: u64) -> Vec<OtherCache> {
-    let claimed: Vec<&str> = TARGETS.iter().map(|t| t.rel).collect();
+    let claimed_owned: Vec<String> = TARGETS.iter().flat_map(|t| t.claimed_rels()).collect();
+    let claimed: Vec<&str> = claimed_owned.iter().map(|s| s.as_str()).collect();
     let display_home = Some(home.to_path_buf());
     let mut out = Vec::new();
     for root in OTHER_CACHE_ROOTS {
@@ -3355,6 +3817,8 @@ mod tests {
             desc: "",
             rel: "unused",
             clear_contents: true,
+            parts: &[],
+            note: "",
         };
         clean_target(&t, &dir).unwrap();
         assert!(dir.exists(), "directory itself must survive");
@@ -3373,6 +3837,8 @@ mod tests {
             desc: "",
             rel: "unused",
             clear_contents: false,
+            parts: &[],
+            note: "",
         };
         clean_target(&t, &dir).unwrap();
         assert!(!dir.exists());
@@ -3386,6 +3852,8 @@ mod tests {
             desc: "",
             rel: "unused",
             clear_contents: false,
+            parts: &[],
+            note: "",
         };
         let missing = env::temp_dir().join("sweepmac-test-definitely-missing");
         assert!(clean_target(&t, &missing).is_ok());
@@ -4274,5 +4742,262 @@ mod tests {
         assert_eq!(names, vec!["Show.fcpbundle", "rec.mp4"]);
         assert!(dirs >= 2, "progress reported per directory");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // --- thresholds ---
+
+    #[test]
+    fn uv_over_its_limit_is_flagged_and_at_the_limit_is_not() {
+        let limit = SIZE_THRESHOLDS
+            .iter()
+            .find(|(id, _)| *id == "uv")
+            .unwrap()
+            .1;
+        assert_eq!(limit, 5 * GIB);
+        let over = threshold_warnings([("uv", limit + 1)], None);
+        assert_eq!(
+            over,
+            vec![Warning::TargetOver {
+                id: "uv",
+                desc: "uv Python package cache",
+                size: limit + 1,
+                limit,
+            }]
+        );
+        assert!(threshold_warnings([("uv", limit)], None).is_empty());
+    }
+
+    #[test]
+    fn targets_without_a_limit_never_warn() {
+        assert!(threshold_warnings([("npm", 500 * GIB), ("nope", 500 * GIB)], None).is_empty());
+    }
+
+    #[test]
+    fn low_free_space_warns_first() {
+        let w = threshold_warnings([("uv", 30 * GIB)], Some(11 * GIB));
+        assert_eq!(w.len(), 2);
+        assert_eq!(
+            w[0],
+            Warning::LowFreeSpace {
+                free: 11 * GIB,
+                limit: LOW_FREE_SPACE_BYTES,
+            }
+        );
+        assert_eq!(w[0].message(), "Only 11.0 GB free (below 15.0 GB)");
+        assert_eq!(
+            w[1].message(),
+            "uv Python package cache is 30.0 GB (over 5.0 GB)"
+        );
+        assert!(threshold_warnings([], Some(LOW_FREE_SPACE_BYTES)).is_empty());
+        assert!(threshold_warnings([], None).is_empty());
+    }
+
+    #[test]
+    fn every_threshold_names_a_real_target() {
+        for (id, limit) in SIZE_THRESHOLDS {
+            assert!(
+                target_by_id(id).is_some(),
+                "threshold for unknown target {id}"
+            );
+            assert!(*limit > 0);
+        }
+    }
+
+    // --- uv prune ---
+
+    #[test]
+    fn uv_cache_without_uv_is_deleted() {
+        let dir = scratch_dir("uv-delete");
+        let cache = dir.join(".cache/uv");
+        fs::create_dir_all(cache.join("archive-v0")).unwrap();
+        fs::write(cache.join("archive-v0/x"), vec![1u8; 4096]).unwrap();
+        assert_eq!(clean_uv_cache(&cache, None).unwrap(), 0);
+        assert!(!cache.exists());
+        assert_eq!(clean_uv_cache(&cache, None).unwrap(), 0, "missing is ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn fake_uv(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let uv = dir.join("uv");
+        fs::write(&uv, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        uv
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uv_cache_with_uv_is_pruned_not_deleted() {
+        let dir = scratch_dir("uv-prune");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("in-use"), vec![1u8; 8192]).unwrap();
+        fs::write(cache.join("unused"), vec![1u8; 8192]).unwrap();
+        // The fake uv records its arguments and "prunes" the unused entry.
+        let log = dir.join("args");
+        let uv = fake_uv(
+            &dir,
+            &format!("echo \"$@\" > '{}'\nrm \"$4/unused\"", log.display()),
+        );
+        let left = clean_uv_cache(&cache, Some(&uv)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().trim(),
+            format!("cache prune --cache-dir {}", cache.display())
+        );
+        assert!(cache.join("in-use").exists());
+        assert!(!cache.join("unused").exists());
+        assert_eq!(left, dir_size(&cache));
+        assert!(left > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_uv_prune_is_an_error_and_keeps_the_cache() {
+        let dir = scratch_dir("uv-fail");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("a"), b"x").unwrap();
+        let uv = fake_uv(&dir, "echo 'lock held' >&2\nexit 2");
+        let err = clean_uv_cache(&cache, Some(&uv)).unwrap_err();
+        assert!(err.to_string().contains("lock held"), "{err}");
+        assert!(cache.join("a").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- poetry split ---
+
+    fn fake_pypoetry(home: &Path) -> PathBuf {
+        let root = home.join("Library/Caches/pypoetry");
+        for (sub, bytes) in [
+            ("cache", 3000usize),
+            ("artifacts", 5000),
+            ("virtualenvs/proj-AbC-py3.12", 7000),
+        ] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("f"), vec![0u8; bytes]).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn poetry_cleans_cache_and_artifacts_but_keeps_virtualenvs() {
+        let home = scratch_dir("poetry");
+        let root = fake_pypoetry(&home);
+        let t = target_by_id("poetry").unwrap();
+        assert_eq!(t.category, "dev");
+        let expected = dir_size(&root.join("cache")) + dir_size(&root.join("artifacts"));
+        assert_eq!(t.measure(&root), expected);
+        assert_eq!(clean_target(t, &root).unwrap(), 0);
+        assert!(!root.join("cache").exists());
+        assert!(!root.join("artifacts").exists());
+        assert!(root.join("virtualenvs/proj-AbC-py3.12/f").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn poetry_venvs_is_opt_in_and_explicit_only() {
+        let t = target_by_id("poetry-venvs").unwrap();
+        assert_eq!(t.rel, "Library/Caches/pypoetry/virtualenvs");
+        assert_eq!(t.category, "envs");
+        assert!(!DEFAULT_CLEAN_CATEGORIES.contains(&t.category));
+        assert!(EXPLICIT_ONLY_CATEGORIES.contains(&t.category));
+        assert!(t.note.contains("poetry install"));
+
+        let home = scratch_dir("poetry-venvs");
+        let root = fake_pypoetry(&home);
+        let venvs = home.join(t.rel);
+        assert!(t.measure(&venvs) > 0);
+        clean_target(t, &venvs).unwrap();
+        assert!(!venvs.exists());
+        assert!(root.join("cache/f").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn other_caches_do_not_double_list_poetry_or_venvs() {
+        let home = scratch_dir("other-poetry");
+        let root = fake_pypoetry(&home);
+        fs::create_dir_all(root.join("unknown")).unwrap();
+        fs::write(root.join("unknown/f"), vec![0u8; 4096]).unwrap();
+        // A virtualenv parked straight under ~/.cache is skipped by name.
+        fs::create_dir_all(home.join(".cache/tool-venv")).unwrap();
+        fs::write(home.join(".cache/tool-venv/f"), vec![0u8; 4096]).unwrap();
+        let rels: Vec<String> = find_other_caches_in(&home, 1)
+            .into_iter()
+            .map(|c| c.rel)
+            .collect();
+        assert_eq!(rels, vec!["Library/Caches/pypoetry/unknown".to_string()]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    // --- Codex ---
+
+    #[test]
+    fn codex_data_is_reported_never_cleaned() {
+        for rel in [".codex/sessions", ".codex/visualizations"] {
+            assert!(
+                APP_DATA
+                    .iter()
+                    .any(|&(_, r, hint)| r == rel && !hint.is_empty()),
+                "{rel} missing from APP_DATA"
+            );
+            assert!(
+                !TARGETS
+                    .iter()
+                    .flat_map(|t| t.claimed_rels())
+                    .any(|c| c == rel
+                        || rel.starts_with(&format!("{c}/"))
+                        || c.starts_with(&format!("{rel}/"))),
+                "{rel} must not be cleanable"
+            );
+        }
+    }
+
+    // --- weekly check ---
+
+    #[test]
+    fn homebrew_cellar_paths_point_at_the_stable_link() {
+        assert_eq!(
+            stable_exe_path(Path::new(
+                "/opt/homebrew/Cellar/sweepmac/0.4.0/bin/sweepmac"
+            )),
+            PathBuf::from("/opt/homebrew/bin/sweepmac")
+        );
+        assert_eq!(
+            stable_exe_path(Path::new("/Users/me/.cargo/bin/sweepmac")),
+            PathBuf::from("/Users/me/.cargo/bin/sweepmac")
+        );
+    }
+
+    #[test]
+    fn launch_agent_only_scans_and_notifies() {
+        let plist = launch_agent_plist(Path::new("/opt/a&b/sweepmac"));
+        assert!(plist.contains(&format!("<string>{LAUNCH_AGENT_LABEL}</string>")));
+        assert!(plist.contains("<string>/opt/a&amp;b/sweepmac</string>"));
+        assert!(plist.contains("<string>check</string>"));
+        assert!(plist.contains("<string>--notify</string>"));
+        assert!(!plist.contains("--clean"));
+        assert!(plist.contains("<key>Weekday</key>"));
+    }
+
+    #[test]
+    fn launch_agent_is_written_under_home() {
+        let home = scratch_dir("launch-agent");
+        assert!(!launch_agent_installed(&home));
+        let path = write_launch_agent(
+            &home,
+            Path::new("/opt/homebrew/Cellar/sweepmac/0.4.0/bin/sweepmac"),
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            home.join("Library/LaunchAgents/dev.sweepmac.check.plist")
+        );
+        assert!(launch_agent_installed(&home));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("<string>/opt/homebrew/bin/sweepmac</string>"));
+        let _ = fs::remove_dir_all(&home);
     }
 }

@@ -108,6 +108,11 @@ so macOS tints it for light and dark menu bars automatically
   the headline total.
 - **Open sweepmac** / **Quit**.
 
+When a scan finds a limit crossed (see [Limits and the weekly
+check](#limits-and-the-weekly-check)), the status item shows `!` and each
+warning is added to the top of the menu as `… — Review cleanup…`, one click
+from the window's review step.
+
 The menu bar never deletes anything on its own: every cleanup goes through the
 window's review step. Scanning runs off the main thread so the menu never
 blocks.
@@ -128,36 +133,40 @@ A single window, ordered by how risky each decision is:
 1. **Storage summary** — the anchor: `4.7 GB safely reclaimable`, with
    `29.5 GB free of 460.4 GB` and a neutral capacity meter that shows free space
    in blue and what your selection would add in green.
-2. **Recommended cleanup** — the regenerable caches a scan found, already
+2. **Over the limit** — a banner, shown only when a cache is over its size
+   limit or free space is under 15 GB, with **Review cleanup** opening the
+   review step for the current selection.
+3. **Recommended cleanup** — the regenerable caches a scan found, already
    selected. The list stays short; the rest fold into their group below.
-3. **Runaway log files** — shown open whenever a scan finds a log over 256 MB
+4. **Runaway log files** — shown open whenever a scan finds a log over 256 MB
    in a home dotfolder or `~/Library/Application Support`. Never preselected.
    A ticked log is emptied in place, not deleted, so whatever writes it keeps
    running; "still growing" marks one written in the last 10 minutes.
-4. **Cache groups** — Developer / System / App caches, collapsed, each showing
-   its item count and total. App caches are never preselected (they re-download).
+5. **Cache groups** — Developer / System / App caches, ML models and Python
+   environments, collapsed, each showing its item count and total. App caches,
+   models and Poetry virtualenvs are never preselected.
    **Other caches** lists folders over 100 MB in `~/Library/Caches` and
    `~/.cache` that the catalogue doesn't name — opt-in, emptied in place.
-5. **Advanced developer cleanup** — collapsed: Docker build cache, unused
+6. **Advanced developer cleanup** — collapsed: Docker build cache, unused
    images, stopped containers and networks, plus the `node_modules` finder and
    every iOS simulator device with its size and how long it has been unused
    (**Select N unused 30+ days**; a booted device is locked). Per-image removal
    has its own list, with in-use images locked.
-5. **Git worktrees & build caches** — collapsed and empty until you press
+7. **Git worktrees & build caches** — collapsed and empty until you press
    **Scan repositories**. Each worktree shows its branch, its size split into
    build output vs. source, and a verdict. Build directories are ordinary
    selectable rows; a worktree verified safe gets its own **Remove worktree…**
    button; an unsafe one is shown read-only with the reason.
-7. **Big files** — empty until you press **Find big files**: single files of
+8. **Big files** — empty until you press **Find big files**: single files of
    2 GB or more in Movies, Downloads and Desktop, each with **Show in Finder**.
    Report only — sweepmac never deletes them.
-8. **Chat media** — WhatsApp's downloaded media. Never part of Review & Clean:
+9. **Chat media** — WhatsApp's downloaded media. Never part of Review & Clean:
    **Clear media…** opens its own confirmation, and refuses while WhatsApp is
    running. Your chats stay and your phone keeps its own copies.
-9. **Irreversible cleanup** — a separate collapsed danger zone for Docker
+10. **Irreversible cleanup** — a separate collapsed danger zone for Docker
    volumes, which hold real data. These are never included by Review & Clean or
    by any select-all, and deleting them needs its own confirmation.
-10. **Recent activity** — collapsed until something happens, then it opens with
+11. **Recent activity** — collapsed until something happens, then it opens with
    the result and the full output behind a details toggle.
 
 Rows have a checkbox and a size, not a button each. One persistent action bar at
@@ -176,6 +185,10 @@ light/dark appearance.
 sweepmac                      # dry run: scan everything and report sizes
 sweepmac --clean              # clean default categories (system, macos, dev, xcode)
 sweepmac --clean --all        # also clean app caches (Brave/Spotify/Ableton — they re-download)
+sweepmac --clean -c envs      # delete Poetry virtualenvs (never part of --all)
+sweepmac check                # report caches over their limit and low free space
+sweepmac check --notify       # …and post a notification if any (what the weekly check runs)
+sweepmac schedule on          # opt-in weekly check (LaunchAgent); `off` / `status`
 sweepmac --clean -c dev,xcode # clean only the given categories
 sweepmac --clean --docker     # also: docker builder/image prune -af
 sweepmac --clean --simulators # also: xcrun simctl delete unavailable
@@ -199,21 +212,49 @@ sweepmac --help
 |----------|---------|
 | `system` | User logs + diagnostic reports (`~/Library/Logs`), Trash |
 | `macos`  | "Cleanup At Startup" temp staging |
-| `dev`    | Poetry, pip, uv, Yarn, pnpm (cache + store), npm, npx, GitHub CLI, Swift Package Manager, Playwright, Puppeteer, Homebrew, Gradle, Maven, Cargo, Go build, JetBrains caches |
+| `dev`    | Poetry (`cache/` + `artifacts/` only), pip, uv (`uv cache prune` when uv is installed), Yarn, pnpm (cache + store), npm, npx, GitHub CLI, Swift Package Manager, Playwright, Puppeteer, Homebrew, Gradle, Maven, Cargo, Go build, JetBrains caches |
 | `xcode`  | DerivedData (build cache), iOS DeviceSupport symbols |
 | `git`    | Git worktrees and their regenerable build dirs *(opt-in — the only category that looks inside a repository)* |
 | `app`    | Chrome, Firefox, Edge, Arc, Brave, Slack, Discord, VS Code, Zoom, Notion, Figma, Telegram, Spotify, Ableton caches, ChatGPT Codex runtime *(opt-in — these re-download; apps you don't have scan as empty and are hidden)* |
 | `models` | Hugging Face downloaded models *(opt-in — each re-downloads, often GBs)* |
+| `envs`   | Poetry virtualenvs (`~/Library/Caches/pypoetry/virtualenvs`) *(opt-in, never in `--all` — each project needs `poetry install` afterwards)* |
 | `logs`   | Log files over 256 MB in home dotfolders and `~/Library/Application Support`, emptied in place *(reported by every scan, cleaned only when asked)* |
 | `other`  | Folders over 100 MB in `~/Library/Caches` and `~/.cache` that no target names, emptied in place *(reported by every scan, cleaned only when asked)* |
 | `big`    | Files over 2 GB in Movies, Downloads and Desktop *(opt-in, report only — never deleted)* |
 
 `system`, `macos`, `dev`, and `xcode` are cleaned by default — note that
 includes **emptying the Trash**. `app`, `models`, `logs`, `other`, `git` and
-`big` are opt-in via `--category` or `--all`, and you can narrow any run with
+`big` are opt-in via `--category` or `--all`; `envs` only via `-c envs`, and you can narrow any run with
 `-c` (e.g. `-c dev,xcode` to leave Trash and logs alone). A bare `sweepmac`
 scan — and a plain `--clean` — reports runaway logs and unlisted caches so they
 can't hide, but still does not walk repositories or personal folders.
+
+## Limits and the weekly check
+
+Caches refill between runs: on one Mac `~/.cache/uv` grew from 3 GB to 30 GB
+in two weeks of agent runs. Every scan (CLI, GUI, menu bar) flags:
+
+- a cache over its limit — today `uv` over 5 GB;
+- free space under 15 GB.
+
+Limits live in `SIZE_THRESHOLDS` and `LOW_FREE_SPACE_BYTES` in
+[src/lib.rs](src/lib.rs). Cleaning `uv` runs `uv cache prune` when `uv` is on
+`PATH` (or in Homebrew, `~/.local/bin`, `~/.cargo/bin`), which keeps entries
+installed environments still use; without uv the folder is deleted.
+
+`sweepmac schedule on` installs a LaunchAgent
+(`~/Library/LaunchAgents/dev.sweepmac.check.plist`) that runs
+`sweepmac check --notify` on Mondays at 10:00. It only measures and posts a
+notification; it never deletes. `sweepmac schedule off` removes it.
+
+## App data sweepmac only reports
+
+Some big folders hold your data, not caches, so the scan lists them with a hint
+and never deletes them: Telegram and WhatsApp, the Claude desktop VM image,
+Cursor state, Colima/OrbStack/Docker Desktop VMs, Unity editors, simulator
+runtimes, and Codex's chat history (`~/.codex/sessions`) and thread
+workspaces (`~/.codex/visualizations`, the files each Codex thread created,
+such as a whole project).
 
 ## Extras
 
@@ -282,8 +323,9 @@ password via the native macOS dialog); `--persist` also writes it to
 ## Adding a target
 
 Edit the `TARGETS` array in [src/lib.rs](src/lib.rs) — each entry is a path
-relative to `$HOME`, a category, a description, and whether to clear the
-directory's contents or remove it entirely.
+relative to `$HOME`, a category, a description, whether to clear the
+directory's contents or remove it entirely, optional `parts` (clean only these
+subfolders) and an optional `note` shown next to it.
 
 ## Layout
 

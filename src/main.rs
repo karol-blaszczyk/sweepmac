@@ -8,12 +8,13 @@ use std::io::{self, Write};
 
 use sweepmac::{
     app_data, clean_build_dir, clean_target, clear_app_media, clear_other_cache, delete_simulator,
-    extras, find_big_files_with, find_git_repos, find_other_caches, find_runaway_logs,
-    git_available, home, human, persist_pty_limit, pty_status, raise_pty_limit, remove_worktree,
-    run_docker_prune, run_simctl_prune, scan, simulator_devices, target_by_id, truncate_log,
-    whatsapp_media, BigFile, GitRepo, LogFile, OtherCache, PtyLevel, SimDevice, Worktree,
-    WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES, OPT_IN_SCAN_CATEGORIES, SIM_IDLE_DAYS,
-    TARGETS,
+    disk_free, extras, find_big_files_with, find_git_repos, find_other_caches, find_runaway_logs,
+    git_available, home, human, install_launch_agent, launch_agent_installed, launch_agent_path,
+    notify, persist_pty_limit, pty_status, raise_pty_limit, remove_worktree, run_docker_prune,
+    run_simctl_prune, scan, simulator_devices, target_by_id, threshold_warnings, truncate_log,
+    uninstall_launch_agent, whatsapp_media, BigFile, GitRepo, LogFile, OtherCache, PtyLevel,
+    SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES,
+    EXPLICIT_ONLY_CATEGORIES, OPT_IN_SCAN_CATEGORIES, SIM_IDLE_DAYS, TARGETS,
 };
 
 const PTY_TARGET: u64 = 999;
@@ -33,6 +34,12 @@ struct Options {
     persist: bool,
     /// Path of a single worktree to remove (individual opt-in — never bulk).
     remove_worktree: Option<String>,
+    /// `check`: measure the default caches and report crossed thresholds.
+    check: bool,
+    /// With `check`: also post a macOS notification when something is crossed.
+    notify: bool,
+    /// `schedule on|off|status`: the opt-in weekly check LaunchAgent.
+    schedule: Option<String>,
 }
 
 fn main() {
@@ -51,9 +58,23 @@ fn main() {
         return;
     }
 
+    if let Some(action) = opts.schedule.as_deref() {
+        std::process::exit(run_schedule(action));
+    }
+
+    if opts.check {
+        run_check(opts.notify);
+        return;
+    }
+
     // Which categories are in play.
     let active: Vec<&str> = if opts.all {
-        ALL_CATEGORIES.to_vec()
+        // `envs` holds project virtualenvs: never swept in by --all.
+        ALL_CATEGORIES
+            .iter()
+            .copied()
+            .filter(|c| !EXPLICIT_ONLY_CATEGORIES.contains(c))
+            .collect()
     } else if let Some(c) = &opts.categories {
         c.iter().map(|s| s.as_str()).collect()
     } else if opts.clean {
@@ -88,6 +109,10 @@ fn main() {
     let total: u64 = rows.iter().map(|r| r.size).sum();
     println!("  {}", "─".repeat(58));
     println!("  {:<40} {:>15}", "reclaimable from caches", human(total));
+    print_warnings(&threshold_warnings(
+        rows.iter().map(|r| (r.id, r.size)),
+        disk_free().map(|(free, _)| free),
+    ));
 
     // Repositories are only looked at when the `git` category is asked for —
     // scanning them at all is a departure from the default promise.
@@ -243,9 +268,19 @@ fn main() {
             continue;
         };
         match clean_target(t, &row.path) {
-            Ok(()) => {
-                freed += row.size;
-                println!("  ✓ cleared {:<24} ({})", row.id, human(row.size));
+            Ok(left) => {
+                let gone = row.size.saturating_sub(left);
+                freed += gone;
+                if left > 0 {
+                    println!(
+                        "  ✓ pruned  {:<24} ({}, kept {} in use)",
+                        row.id,
+                        human(gone),
+                        human(left)
+                    );
+                } else {
+                    println!("  ✓ cleared {:<24} ({})", row.id, human(gone));
+                }
             }
             Err(e) => eprintln!("  ✗ {:<24} {}", row.id, e),
         }
@@ -459,6 +494,9 @@ fn print_table(rows: &[sweepmac::ScanRow]) {
             truncate(row.desc, 34),
             human(row.size)
         );
+        if let Some(t) = target_by_id(row.id).filter(|t| !t.note.is_empty()) {
+            println!("  {:<12} └ {}", "", t.note);
+        }
     }
     if hidden > 0 {
         println!(
@@ -467,6 +505,106 @@ fn print_table(rows: &[sweepmac::ScanRow]) {
             format!("({hidden} more empty or not installed)"),
             ""
         );
+    }
+}
+
+/// Thresholds a scan found crossed, with the way to act on them.
+fn print_warnings(warnings: &[Warning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    println!("\n  Over the limit:");
+    for w in warnings {
+        println!("  ! {}", w.message());
+    }
+    println!("    └ review and clean: sweepmac --clean (asks before deleting)");
+}
+
+/// `sweepmac check [--notify]`: measure the default caches and free space,
+/// print crossed thresholds, and optionally notify. Never deletes. This is
+/// what the weekly LaunchAgent runs.
+fn run_check(notify_user: bool) {
+    let rows = scan(DEFAULT_CLEAN_CATEGORIES).unwrap_or_default();
+    let warnings = threshold_warnings(
+        rows.iter().map(|r| (r.id, r.size)),
+        disk_free().map(|(free, _)| free),
+    );
+    if warnings.is_empty() {
+        println!("  All caches within limits.");
+        return;
+    }
+    print_warnings(&warnings);
+    if notify_user {
+        let mut body: Vec<String> = warnings.iter().take(2).map(|w| w.message()).collect();
+        if warnings.len() > 2 {
+            body.push(format!("and {} more", warnings.len() - 2));
+        }
+        let body = format!("{}. Open sweepmac to review cleanup.", body.join("; "));
+        if let Err(e) = notify("sweepmac", &body) {
+            eprintln!("  note: could not post a notification: {e}");
+        }
+    }
+}
+
+/// `sweepmac schedule on|off|status`: the opt-in weekly check. It only scans
+/// and notifies; deleting always goes through a review.
+fn run_schedule(action: &str) -> i32 {
+    let Ok(home) = home() else {
+        eprintln!("error: $HOME is not set");
+        return 1;
+    };
+    match action {
+        "on" => {
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: cannot find this program's path: {e}");
+                    return 1;
+                }
+            };
+            match install_launch_agent(&exe) {
+                Ok(path) => {
+                    println!(
+                        "  ✓ Weekly check on (Mondays 10:00): {}\n    It scans and notifies when a limit is crossed. It never deletes.",
+                        path.display()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("  ✗ {e}");
+                    1
+                }
+            }
+        }
+        "off" => match uninstall_launch_agent() {
+            Ok(true) => {
+                println!("  ✓ Weekly check off.");
+                0
+            }
+            Ok(false) => {
+                println!("  Weekly check was not on.");
+                0
+            }
+            Err(e) => {
+                eprintln!("  ✗ {e}");
+                1
+            }
+        },
+        "status" => {
+            if launch_agent_installed(&home) {
+                println!(
+                    "  Weekly check: on ({})",
+                    launch_agent_path(&home).display()
+                );
+            } else {
+                println!("  Weekly check: off (turn on with `sweepmac schedule on`)");
+            }
+            0
+        }
+        other => {
+            eprintln!("error: unknown schedule action '{other}' (on, off or status)");
+            2
+        }
     }
 }
 
@@ -741,6 +879,9 @@ fn parse_args() -> Result<Options, i32> {
         fix_pty: false,
         persist: false,
         remove_worktree: None,
+        check: false,
+        notify: false,
+        schedule: None,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -752,6 +893,15 @@ fn parse_args() -> Result<Options, i32> {
                 return Err(0);
             }
             "scan" => {}
+            "check" => opts.check = true,
+            "--notify" => opts.notify = true,
+            "schedule" => {
+                let action = args.get(i + 1).filter(|a| !a.starts_with('-'));
+                if action.is_some() {
+                    i += 1;
+                }
+                opts.schedule = Some(action.cloned().unwrap_or_else(|| "status".into()));
+            }
             "fix-pty" => opts.fix_pty = true,
             "--persist" => opts.persist = true,
             "--clean" => opts.clean = true,
@@ -820,6 +970,8 @@ USAGE:
     sweepmac [scan]                 Dry run: scan and report sizes (default)
     sweepmac --clean                Clean default categories ({defaults})
     sweepmac --clean --all          Also clean app caches + ML models (re-download)
+    sweepmac --clean -c envs        Delete Poetry virtualenvs (never in --all;
+                                    each project needs `poetry install` after)
     sweepmac --clean -c models      Clean downloaded ML models only
     sweepmac --clean -c dev,xcode   Clean only the given categories
     sweepmac --clean --docker       Also prune Docker build cache + images
@@ -837,12 +989,16 @@ USAGE:
     sweepmac -c git                 Find git worktrees + their build dirs
     sweepmac --clean -c git         Delete those build dirs (regenerable)
     sweepmac --remove-worktree <p>  Remove one SAFE worktree (archives it first)
+    sweepmac check [--notify]       Report caches over their limit and low disk
+                                    space (uv over 5 GB, under 15 GB free)
+    sweepmac schedule on|off|status Opt-in weekly `check --notify` LaunchAgent;
+                                    it notifies, it never deletes
     sweepmac fix-pty [--persist]    Raise the macOS pty limit (fixes \"out of
                                     pty devices\"); --persist survives reboots
 
 OPTIONS:
     -c, --category <csv>   Comma-separated categories: {cats}
-        --all              Include every category (adds app caches, models AND git)
+        --all              Include every category but envs (adds app caches, models AND git)
         --clean            Actually delete (otherwise it's a dry run)
     -y, --yes              Skip the confirmation prompt
         --docker           Run `docker builder/image prune -af`
@@ -881,6 +1037,6 @@ CATEGORIES:",
         "big"
     );
     println!(
-        "\nSafe by default: only regenerable caches are touched, and nothing is\ndeleted without --clean. App caches, ML models and the git category are opt-in, and\nrepositories are only looked at when you ask for `-c git` (or --all).\nEven then, --clean only deletes regenerable build dirs; removing a worktree\nis always one explicit --remove-worktree at a time, and only when sweepmac\nhas verified its content is already on the default branch.\n"
+        "\nSafe by default: only regenerable caches are touched, and nothing is\ndeleted without --clean. App caches, ML models, virtualenvs and the git category are opt-in, and\nrepositories are only looked at when you ask for `-c git` (or --all).\nEven then, --clean only deletes regenerable build dirs; removing a worktree\nis always one explicit --remove-worktree at a time, and only when sweepmac\nhas verified its content is already on the default branch.\n"
     );
 }

@@ -31,6 +31,28 @@ where the biggest items were none of the known caches.
 - A tiny dependency-free JSON reader for `simctl` output keeps the CLI
   std-only.
 
+Stops caches ballooning between runs. Prompted by `~/.cache/uv` growing from
+3 GB to 30 GB in two weeks of agent runs.
+
+- Size limits per target (`uv` at 5 GB) and a low-free-space limit (15 GB).
+  Crossings show in the CLI scan ("Over the limit"), as a GUI banner with
+  **Review cleanup**, and in the menu bar as `!` plus one clickable
+  "… — Review cleanup…" line per warning.
+- Cleaning `uv` runs `uv cache prune --cache-dir ~/.cache/uv` when uv is
+  installed, keeping what environments use, and reports what it kept. Without
+  uv the folder is deleted as before.
+- `sweepmac check [--notify]` and an opt-in weekly LaunchAgent
+  (`sweepmac schedule on|off|status`, `dev.sweepmac.check`). It scans and
+  notifies, and never deletes.
+- `poetry` now cleans only `cache/` and `artifacts/` in
+  `~/Library/Caches/pypoetry`. Virtualenvs moved to a new `poetry-venvs`
+  target in a new `envs` category: opt-in, never preselected, not part of
+  `--all`, with the note "each project needs `poetry install` afterwards".
+- Codex chat history (`~/.codex/sessions`) and thread workspaces
+  (`~/.codex/visualizations`, the files each Codex thread created) are listed
+  under large app data, report only.
+- Targets can name `parts` (subfolders to clean) and a `note`.
+
 ## v0.3.3 — 2026-10-15
 
 - New `dev` targets: uv cache (`~/.cache/uv`), npx cache (`~/.npm/_npx`),

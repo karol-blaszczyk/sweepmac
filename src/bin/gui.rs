@@ -30,10 +30,10 @@ use sweepmac::{
     find_big_files_with, find_git_repos_with, find_node_modules_with, find_other_caches,
     find_runaway_logs, home, human, persist_pty_limit, progress_label, pty_status, raise_pty_limit,
     remove_worktree, reveal_in_finder, scan_with, simulator_devices, summarize, target_by_id,
-    truncate_log, whatsapp_media, AppMedia, BigFile, DockerImage, DockerInfo, DockerVolume,
-    GitRepo, LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable,
-    SelectionSummary, SimDevice, Worktree, WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES,
-    SIM_IDLE_DAYS,
+    threshold_warnings, truncate_log, whatsapp_media, AppMedia, BigFile, DockerImage, DockerInfo,
+    DockerVolume, GitRepo, LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable,
+    SelectionSummary, SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES,
+    DEFAULT_CLEAN_CATEGORIES, SIM_IDLE_DAYS,
 };
 
 use ui::style::{self, Tokens};
@@ -913,11 +913,12 @@ impl App {
                     } => {
                         let _ = tx.send(Msg::Log(format!("clean {}", path.display())));
                         ctx.request_repaint();
-                        match target_by_id(id) {
-                            Some(t) if clean_target(t, &path).is_ok() => {
-                                freed += size;
+                        match target_by_id(id).map(|t| clean_target(t, &path)) {
+                            Some(Ok(left)) => {
+                                let gone = size.saturating_sub(left);
+                                freed += gone;
                                 let _ = tx
-                                    .send(Msg::Log(format!("  cleaned {desc} ({})", human(size))));
+                                    .send(Msg::Log(format!("  cleaned {desc} ({})", human(gone))));
                             }
                             _ => {
                                 failures += 1;
@@ -1603,6 +1604,8 @@ struct Effects {
     reveal: Option<PathBuf>,
     /// Open the confirmation for clearing WhatsApp media.
     request_media: bool,
+    /// Open the review step for the current selection (threshold banner).
+    open_review: bool,
 }
 
 /// Display groups for cache categories, in first-screen order.
@@ -1611,6 +1614,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("System caches", &["system", "macos"]),
     ("App caches", &["app"]),
     ("Downloaded ML models", &["models"]),
+    ("Python environments", &["envs"]),
 ];
 
 fn cache_key(id: &str) -> String {
@@ -1829,6 +1833,11 @@ impl App {
                             }
                         }
 
+                        let warnings = self.warnings();
+                        if !warnings.is_empty() {
+                            fx.open_review = self.threshold_banner(ui, &warnings, can_act);
+                            ui.add_space(style::SECTION_GAP);
+                        }
                         self.recommended_section(ui, &mut fx);
                         ui.add_space(style::SECTION_GAP);
                         if !self.logs.is_empty() {
@@ -1981,6 +1990,9 @@ impl App {
                 if let Some(persist) = fx.pty_action {
                     self.run_pty(persist);
                 }
+                if fx.open_review {
+                    self.review = self.build_review();
+                }
             });
     }
 
@@ -2105,6 +2117,13 @@ impl App {
                         ));
                         ui.add_space(4.0);
                     }
+                    if *label == "Python environments" {
+                        ui.label(style::meta(
+                            &t,
+                            "Left unselected: these are project environments, not caches.",
+                        ));
+                        ui.add_space(4.0);
+                    }
                     if *label == "App caches" {
                         ui.label(style::meta(
                             &t,
@@ -2121,7 +2140,7 @@ impl App {
                             &t,
                             RowView {
                                 name: r.desc,
-                                note: None,
+                                note: target_by_id(r.id).map(|t| t.note).filter(|n| !n.is_empty()),
                                 size: r.size,
                                 checked: self.selected.contains(&cache_key(r.id)),
                                 enabled: true,
@@ -3116,6 +3135,52 @@ impl App {
     }
 
     /// The macOS pty-exhaustion notice. Not cleanup: a system limit with a fix.
+    /// Thresholds the last scan crossed (oversized caches, low free space).
+    fn warnings(&self) -> Vec<Warning> {
+        threshold_warnings(
+            self.rows.iter().map(|r| (r.id, r.size)),
+            (self.disk.1 > 0).then_some(self.disk.0),
+        )
+    }
+
+    /// Banner for crossed thresholds. Returns true when "Review cleanup" was
+    /// clicked: it opens the ordinary review step, never cleans directly.
+    fn threshold_banner(&self, ui: &mut egui::Ui, warnings: &[Warning], can_act: bool) -> bool {
+        let t = self.tokens;
+        let mut review = false;
+        style::tinted_group(ui, &t, t.caution, |ui| {
+            ui.label(
+                RichText::new("Over the limit")
+                    .size(style::T_BODY)
+                    .strong()
+                    .color(t.caution),
+            );
+            ui.add_space(4.0);
+            for w in warnings {
+                ui.label(
+                    RichText::new(w.message())
+                        .size(style::T_META)
+                        .color(t.text_secondary),
+                );
+            }
+            ui.add_space(8.0);
+            let has_selection = !self.summary().is_empty();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        can_act && has_selection,
+                        style::primary_button(&t, "Review cleanup"),
+                    )
+                    .clicked()
+                {
+                    review = true;
+                }
+                ui.label(style::meta(&t, "nothing is deleted until you confirm"));
+            });
+        });
+        review
+    }
+
     fn pty_notice(&self, ui: &mut egui::Ui, pty: &PtyStatus, can_act: bool) -> Option<bool> {
         let t = self.tokens;
         let mut action = None;

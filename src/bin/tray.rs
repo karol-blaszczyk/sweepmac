@@ -19,7 +19,9 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use sweepmac::{disk_free, find_git_repos, home, human, scan, DEFAULT_CLEAN_CATEGORIES};
+use sweepmac::{
+    disk_free, find_git_repos, home, human, scan, threshold_warnings, DEFAULT_CLEAN_CATEGORIES,
+};
 
 /// Nominal template size in points; macOS wants the @2x pixel buffer.
 const TEMPLATE_PT: u32 = 18;
@@ -31,6 +33,8 @@ struct ScanReport {
     safe: u64,
     disk_free: u64,
     disk_total: u64,
+    /// Crossed thresholds (oversized caches, low free space), one line each.
+    warnings: Vec<String>,
 }
 
 /// What the opt-in repository walk found. Kept out of `ScanReport` — and out
@@ -51,7 +55,11 @@ enum UserEvent {
 
 /// Long-lived menu handles updated after each scan.
 struct Tray {
-    _tray: TrayIcon, // kept alive; dropping removes the icon
+    tray: TrayIcon, // kept alive; dropping removes the icon
+    menu: Menu,
+    /// One clickable "… — Review cleanup" line per crossed threshold, at the
+    /// top of the menu. Replaced after every scan.
+    warn_items: Vec<MenuItem>,
     status: MenuItem,
     disk: MenuItem,
     review: MenuItem,
@@ -116,6 +124,7 @@ fn main() {
                     // Both routes open the window; cleaning is always confirmed
                     // there, never silently from the menu bar.
                     "review" => open_window(true),
+                    id if id.starts_with("warn-") => open_window(true),
                     "open" => open_window(false),
                     "quit" => *control_flow = ControlFlow::Exit,
                     _ => {}
@@ -177,6 +186,35 @@ impl Tray {
         }
         // Nothing to reclaim: leave the review route visible but inert.
         self.review.set_enabled(r.safe > 0);
+        self.apply_warnings(&r.warnings);
+    }
+
+    /// Show crossed thresholds at the top of the menu, each a one-click route
+    /// to the review step, and flag the status item with "!" while any stand.
+    fn apply_warnings(&mut self, warnings: &[String]) {
+        for item in self.warn_items.drain(..) {
+            let _ = self.menu.remove(&item);
+        }
+        for (n, w) in warnings.iter().enumerate() {
+            let item = MenuItem::with_id(
+                format!("warn-{n}"),
+                format!("{w} — Review cleanup…"),
+                true,
+                None,
+            );
+            if self.menu.insert(&item, n).is_ok() {
+                self.warn_items.push(item);
+            }
+        }
+        if warnings.is_empty() {
+            self.tray.set_title(None::<&str>);
+            let _ = self.tray.set_tooltip(Some("sweepmac — safe cleanup"));
+        } else {
+            self.tray.set_title(Some("!"));
+            let _ = self
+                .tray
+                .set_tooltip(Some(format!("sweepmac — {}", warnings.join("; "))));
+        }
     }
 }
 
@@ -207,7 +245,7 @@ fn build_tray() -> Tray {
     .expect("build menu");
 
     let mut builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         .with_tooltip("sweepmac — safe cleanup");
     // The designed monochrome alpha mask at @2x for the nominal 18pt slot.
     // `with_icon_as_template` hands tinting to macOS, so the mark tracks light
@@ -225,7 +263,9 @@ fn build_tray() -> Tray {
     let tray = builder.build().expect("build tray icon");
 
     Tray {
-        _tray: tray,
+        tray,
+        menu,
+        warn_items: Vec::new(),
         status,
         disk,
         review,
@@ -261,16 +301,21 @@ fn spawn_git_scan(proxy: &EventLoopProxy<UserEvent>) {
 fn spawn_scan(proxy: &EventLoopProxy<UserEvent>) {
     let proxy = proxy.clone();
     thread::spawn(move || {
-        let safe: u64 = scan(DEFAULT_CLEAN_CATEGORIES)
-            .unwrap_or_default()
-            .iter()
-            .map(|r| r.size)
-            .sum();
+        let rows = scan(DEFAULT_CLEAN_CATEGORIES).unwrap_or_default();
+        let safe: u64 = rows.iter().map(|r| r.size).sum();
         let (disk_free, disk_total) = disk_free().unwrap_or((0, 0));
+        let warnings = threshold_warnings(
+            rows.iter().map(|r| (r.id, r.size)),
+            (disk_total > 0).then_some(disk_free),
+        )
+        .iter()
+        .map(|w| w.message())
+        .collect();
         let _ = proxy.send_event(UserEvent::Scanned(ScanReport {
             safe,
             disk_free,
             disk_total,
+            warnings,
         }));
     });
 }
