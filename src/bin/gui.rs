@@ -28,12 +28,13 @@ use sweepmac::{
     action_enabled, app_data, bulk_selectable_keys, clean_build_dir, clean_target, clear_app_media,
     clear_other_cache, delete_simulator, dir_size, disk_free, docker_info_with,
     find_big_files_with, find_git_repos_with, find_node_modules_with, find_other_caches,
-    find_runaway_logs, home, human, persist_pty_limit, progress_label, pty_status, raise_pty_limit,
-    remove_worktree, reveal_in_finder, scan_with, simulator_devices, summarize, target_by_id,
-    threshold_warnings, truncate_log, whatsapp_media, AppDataRow, AppMedia, BigFile, DockerImage,
-    DockerInfo, DockerVolume, GitRepo, LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk,
-    Selectable, SelectionSummary, SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES,
-    DEFAULT_CLEAN_CATEGORIES, SIM_IDLE_DAYS,
+    find_runaway_logs, home, human, open_app, persist_pty_limit, progress_label, pty_status,
+    raise_pty_limit, remove_worktree, reveal_in_finder, scan_with, simulator_devices, summarize,
+    target_by_id, threshold_warnings, trim_colima_disk, truncate_log, whatsapp_media,
+    AppDataAction, AppDataRow, AppMedia, BigFile, DockerImage, DockerInfo, DockerVolume, GitRepo,
+    LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable, SelectionSummary,
+    SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES,
+    SIM_IDLE_DAYS,
 };
 
 use ui::style::{self, Tokens};
@@ -1298,6 +1299,47 @@ impl App {
         });
     }
 
+    /// `fstrim` inside the Colima VM, so space a Docker prune freed in the VM
+    /// leaves the disk image on the Mac. Deletes nothing; rescans afterwards so
+    /// the Colima row shows the new size.
+    fn run_trim_colima(&mut self) {
+        self.phase = Phase::Working;
+        self.log.clear();
+        self.started = Some(Instant::now());
+        self.last_progress = Some(Instant::now());
+        self.activity_open = true;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.status = "Trimming the Colima VM disk…".into();
+        let (tx, rx): (Sender<Msg>, Receiver<Msg>) = std::sync::mpsc::channel();
+        self.work_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Msg::Log("colima ssh -- sudo fstrim -a".into()));
+            ctx.request_repaint();
+            let (freed, ok, summary) = match trim_colima_disk() {
+                Ok(0) => (
+                    0,
+                    true,
+                    "Colima disk trimmed: nothing to hand back. Prune Docker first \
+                     (Advanced developer cleanup), then trim again."
+                        .to_string(),
+                ),
+                Ok(n) => (n, true, format!("Colima disk trimmed, {} freed", human(n))),
+                Err(e) => {
+                    let _ = tx.send(Msg::Log(e.clone()));
+                    (0, false, format!("Could not trim the Colima disk: {e}"))
+                }
+            };
+            let _ = tx.send(Msg::Done {
+                freed,
+                ok,
+                summary,
+                rescan: true,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     fn elapsed_secs(&self) -> u64 {
         self.started.map(|t| t.elapsed().as_secs()).unwrap_or(0)
     }
@@ -1595,6 +1637,10 @@ struct Effects {
     reveal: Option<PathBuf>,
     /// Open the confirmation for clearing WhatsApp media.
     request_media: bool,
+    /// Open this app (an app-data row's "Open …").
+    open_app: Option<&'static str>,
+    /// Trim the Colima VM disk.
+    trim_colima: bool,
 }
 
 /// Display groups for cache categories, in first-screen order.
@@ -1842,7 +1888,7 @@ impl App {
                         self.caches_header(ui);
                         self.cache_groups(ui, &mut fx);
                         ui.add_space(style::SECTION_GAP);
-                        if self.also_on_this_mac(ui, &mut fx) {
+                        if self.also_on_this_mac(ui, can_act, &mut fx) {
                             ui.add_space(style::SECTION_GAP);
                         }
                         self.advanced_section(ui, can_act, &mut fx);
@@ -1989,6 +2035,14 @@ impl App {
                 if let Some(persist) = fx.pty_action {
                     self.run_pty(persist);
                 }
+                if let Some(app) = fx.open_app.take() {
+                    if let Err(e) = open_app(app) {
+                        self.push_activity(false, format!("Could not open {app}: {e}"));
+                    }
+                }
+                if fx.trim_colima {
+                    self.run_trim_colima();
+                }
             });
     }
 
@@ -2015,7 +2069,7 @@ impl App {
     /// simulators (cleaned under Advanced) and large app data (cleared in the
     /// owning app; report only). Shown open, because on a full disk this is
     /// usually where most of the space is. Returns false when there is nothing.
-    fn also_on_this_mac(&self, ui: &mut egui::Ui, fx: &mut Effects) -> bool {
+    fn also_on_this_mac(&self, ui: &mut egui::Ui, can_act: bool, fx: &mut Effects) -> bool {
         let t = self.tokens;
         let docker = self
             .docker
@@ -2060,6 +2114,16 @@ impl App {
                 if n > 0 {
                     ui.add_space(style::ROW_GAP);
                 }
+                let (label, enabled) = match r.action {
+                    AppDataAction::Reveal => ("Show in Finder".to_string(), true),
+                    AppDataAction::OpenApp(app) => (format!("Open {app}"), true),
+                    // Only the media; the confirmation says what stays.
+                    AppDataAction::ClearWhatsAppMedia => (
+                        "Clear media…".to_string(),
+                        can_act && self.whatsapp.is_some(),
+                    ),
+                    AppDataAction::TrimColima => ("Trim VM disk".to_string(), can_act),
+                };
                 if w::action_row(
                     ui,
                     &t,
@@ -2067,10 +2131,15 @@ impl App {
                     Some(r.hint),
                     r.size,
                     Some(&r.path.to_string_lossy()),
-                    style::quiet_button(&t, "Show in Finder"),
-                    true,
+                    style::quiet_button(&t, &label),
+                    enabled,
                 ) {
-                    fx.reveal = Some(r.path.clone());
+                    match r.action {
+                        AppDataAction::Reveal => fx.reveal = Some(r.path.clone()),
+                        AppDataAction::OpenApp(app) => fx.open_app = Some(app),
+                        AppDataAction::ClearWhatsAppMedia => fx.request_media = true,
+                        AppDataAction::TrimColima => fx.trim_colima = true,
+                    }
                 }
             }
         });

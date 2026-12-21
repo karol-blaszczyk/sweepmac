@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Large app data rows in the GUI get the button that fits them: **Open …**
+  for the owning app (Unity Hub, Telegram, Codex, Cursor, OrbStack, Docker,
+  when installed), **Clear media…** for WhatsApp (the existing confirmation),
+  and **Trim VM disk** for Colima, which runs `colima ssh -- sudo fstrim -a`
+  and reports how much the disk image shrank. Everything else keeps
+  **Show in Finder**.
+
 ## v0.4.0 — 2026-12-21
 
 Finds space the catalogue can't name in advance. Prompted by a 4 GB-free Mac

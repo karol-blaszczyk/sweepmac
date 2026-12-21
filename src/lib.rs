@@ -1742,7 +1742,7 @@ pub const APP_DATA: &[(&str, &str, &str)] = &[
     (
         "Colima VM disk",
         ".colima/_lima",
-        "docker image prune -a, then `colima ssh -- sudo fstrim -a`",
+        "prune Docker first (--docker), then trim the disk: `colima ssh -- sudo fstrim -a`",
     ),
     (
         "OrbStack data",
@@ -1779,12 +1779,88 @@ pub const APP_DATA: &[(&str, &str, &str)] = &[
 /// WhatsApp folder isn't worth a line.
 pub const APP_DATA_MIN_BYTES: u64 = 512 * 1024 * 1024;
 
+/// What a front-end offers next to an [`APP_DATA`] row. None of these
+/// deletes app data wholesale: each is either a pointer to the right place or
+/// a narrow action already proven safe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppDataAction {
+    /// Show the folder in Finder.
+    Reveal,
+    /// Open the app that owns the data, by its `/Applications` name.
+    OpenApp(&'static str),
+    /// Clear WhatsApp's downloaded media (see [`whatsapp_media`]), behind its
+    /// own confirmation.
+    ClearWhatsAppMedia,
+    /// `fstrim` inside the Colima VM, which hands blocks freed by a Docker
+    /// prune back to macOS (see [`trim_colima_disk`]). Deletes nothing.
+    TrimColima,
+}
+
+/// The action for each [`APP_DATA`] path that has one better than
+/// [`AppDataAction::Reveal`]. An `OpenApp` whose app isn't installed falls
+/// back to `Reveal`.
+const APP_DATA_ACTIONS: &[(&str, AppDataAction)] = &[
+    (
+        "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram",
+        AppDataAction::OpenApp("Telegram"),
+    ),
+    (
+        "Library/Group Containers/group.net.whatsapp.WhatsApp.shared",
+        AppDataAction::ClearWhatsAppMedia,
+    ),
+    (
+        "Library/Application Support/Cursor/User/globalStorage",
+        AppDataAction::OpenApp("Cursor"),
+    ),
+    (".colima/_lima", AppDataAction::TrimColima),
+    (
+        "Library/Group Containers/HUAQ24HBR6.dev.orbstack",
+        AppDataAction::OpenApp("OrbStack"),
+    ),
+    (
+        "Library/Containers/com.docker.docker",
+        AppDataAction::OpenApp("Docker"),
+    ),
+    (
+        "/Applications/Unity/Hub/Editor",
+        AppDataAction::OpenApp("Unity Hub"),
+    ),
+    (".codex/sessions", AppDataAction::OpenApp("Codex")),
+];
+
+/// The action for an [`APP_DATA`] path, given which apps are installed.
+pub fn app_data_action(rel: &str, installed: impl Fn(&str) -> bool) -> AppDataAction {
+    match APP_DATA_ACTIONS.iter().find(|(r, _)| *r == rel) {
+        Some(&(_, AppDataAction::OpenApp(app))) if !installed(app) => AppDataAction::Reveal,
+        Some(&(_, action)) => action,
+        None => AppDataAction::Reveal,
+    }
+}
+
+/// True when `<name>.app` is in `/Applications` or `~/Applications`.
+pub fn app_installed(name: &str) -> bool {
+    let bundle = format!("{name}.app");
+    Path::new("/Applications").join(&bundle).exists()
+        || home().is_ok_and(|h| h.join("Applications").join(&bundle).exists())
+}
+
+/// Open an installed app by name (`open -a`).
+pub fn open_app(name: &str) -> io::Result<()> {
+    let status = Command::new("open").args(["-a", name]).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("could not open {name}")))
+    }
+}
+
 /// One measured [`APP_DATA`] entry (or the simulator runtimes).
 pub struct AppDataRow {
     pub label: &'static str,
     pub path: PathBuf,
     pub size: u64,
     pub hint: &'static str,
+    pub action: AppDataAction,
 }
 
 /// Measure [`APP_DATA`] plus iOS simulator runtimes, keeping entries of at
@@ -1807,6 +1883,7 @@ pub fn app_data() -> Vec<AppDataRow> {
                 path,
                 size,
                 hint,
+                action: app_data_action(rel, app_installed),
             }
         })
         .collect();
@@ -1816,11 +1893,57 @@ pub fn app_data() -> Vec<AppDataRow> {
             path: PathBuf::from("/Library/Developer/CoreSimulator"),
             size,
             hint: "xcrun simctl runtime list, then xcrun simctl runtime delete <id>",
+            action: AppDataAction::Reveal,
         });
     }
     out.retain(|r| r.size >= APP_DATA_MIN_BYTES);
     out.sort_by_key(|r| std::cmp::Reverse(r.size));
     out
+}
+
+/// How long `fstrim` inside the Colima VM may run.
+const COLIMA_TRIM_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Find the `colima` binary: `$PATH`, then the Homebrew folders a
+/// Finder-launched app's PATH lacks.
+pub fn colima_bin() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    dirs.extend(EXTRA_BIN_DIRS.iter().map(PathBuf::from));
+    dirs.into_iter()
+        .map(|d| d.join("colima"))
+        .find(|p| p.is_file())
+}
+
+/// Shrink the Colima VM disk under `$HOME/.colima/_lima`: run
+/// `colima ssh -- sudo fstrim -a` so blocks a Docker prune freed inside the
+/// VM are released by the sparse disk image. Returns the bytes the folder
+/// shrank by. Deletes no data; needs Colima running.
+pub fn trim_colima_disk() -> Result<u64, String> {
+    let colima = colima_bin().ok_or("colima is not installed")?;
+    let disk = home().map_err(|e| e.to_string())?.join(".colima/_lima");
+    trim_colima_disk_with(&colima, &disk)
+}
+
+/// [`trim_colima_disk`] with an explicit `colima` binary and disk folder.
+pub fn trim_colima_disk_with(colima: &Path, disk: &Path) -> Result<u64, String> {
+    let running = output_with_timeout(Command::new(colima).arg("status"), DOCKER_QUERY_TIMEOUT)
+        .is_some_and(|o| o.status.success());
+    if !running {
+        return Err("Colima isn't running: start it with `colima start`, then trim".into());
+    }
+    let before = dir_size(disk);
+    let mut cmd = Command::new(colima);
+    cmd.args(["ssh", "--", "sudo", "fstrim", "-a"]);
+    match output_with_timeout(&mut cmd, COLIMA_TRIM_TIMEOUT) {
+        Some(out) if out.status.success() => Ok(before.saturating_sub(dir_size(disk))),
+        Some(out) => Err(format!(
+            "fstrim failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        None => Err("fstrim did not finish (timed out, or colima could not start)".into()),
+    }
 }
 
 /// Total size of the installed simulator runtime disk images. They live in a
@@ -4999,5 +5122,94 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("<string>/opt/homebrew/bin/sweepmac</string>"));
         let _ = fs::remove_dir_all(&home);
+    }
+
+    // --- app data actions ---
+
+    #[test]
+    fn app_data_actions_point_at_the_right_place() {
+        let all = |_: &str| true;
+        let none = |_: &str| false;
+        assert_eq!(
+            app_data_action(".colima/_lima", none),
+            AppDataAction::TrimColima
+        );
+        assert_eq!(
+            app_data_action(
+                "Library/Group Containers/group.net.whatsapp.WhatsApp.shared",
+                none
+            ),
+            AppDataAction::ClearWhatsAppMedia
+        );
+        assert_eq!(
+            app_data_action("/Applications/Unity/Hub/Editor", all),
+            AppDataAction::OpenApp("Unity Hub")
+        );
+        // Not installed: show the folder instead of a button that fails.
+        assert_eq!(
+            app_data_action("/Applications/Unity/Hub/Editor", none),
+            AppDataAction::Reveal
+        );
+        // Your own work and the Claude VM only ever get Finder.
+        for rel in [
+            ".codex/visualizations",
+            "Library/Application Support/Claude/vm_bundles",
+        ] {
+            assert_eq!(app_data_action(rel, all), AppDataAction::Reveal);
+        }
+    }
+
+    #[test]
+    fn every_app_data_action_names_an_app_data_path() {
+        for (rel, _) in APP_DATA_ACTIONS {
+            assert!(
+                APP_DATA.iter().any(|&(_, r, _)| r == *rel),
+                "action for unknown path {rel}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_colima(dir: &Path, status_exit: i32, log: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("colima");
+        fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = status ]; then exit {status_exit}; fi\necho \"$@\" > '{}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn colima_trim_runs_fstrim_inside_the_vm() {
+        let dir = scratch_dir("colima-trim");
+        let disk = dir.join("_lima");
+        fs::create_dir_all(&disk).unwrap();
+        let log = dir.join("args");
+        let colima = fake_colima(&dir, 0, &log);
+        assert_eq!(trim_colima_disk_with(&colima, &disk).unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().trim(),
+            "ssh -- sudo fstrim -a"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn colima_trim_refuses_when_colima_is_stopped() {
+        let dir = scratch_dir("colima-stopped");
+        let log = dir.join("args");
+        let colima = fake_colima(&dir, 1, &log);
+        let err = trim_colima_disk_with(&colima, &dir).unwrap_err();
+        assert!(err.contains("colima start"), "{err}");
+        assert!(!log.exists(), "fstrim must not run");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

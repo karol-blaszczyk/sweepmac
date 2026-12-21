@@ -148,8 +148,10 @@ A single window, ordered by how risky each decision is:
    emptied in place.
 4. **Also on this Mac** — where the rest of the space is: Docker and simulator
    devices (cleaned under Advanced), and large app data such as VM disks, chat
-   apps and Codex, each with how to clear it in its own app and
-   **Show in Finder**. Report only.
+   apps and Codex, each with how to clear it. Its button goes to the right
+   place: **Open Unity Hub** / **Open Telegram** / **Open Codex** (when
+   installed), **Clear media…** for WhatsApp (its own confirmation, media
+   only), **Trim VM disk** for Colima, and **Show in Finder** for the rest.
 5. **Advanced developer cleanup** — collapsed: Docker build cache, unused
    images, stopped containers and networks, plus the `node_modules` finder and
    every iOS simulator device with its size and how long it has been unused
@@ -258,6 +260,12 @@ Cursor state, Colima/OrbStack/Docker Desktop VMs, Unity editors, simulator
 runtimes, and Codex's chat history (`~/.codex/sessions`) and thread
 workspaces (`~/.codex/visualizations`, the files each Codex thread created,
 such as a whole project).
+
+Two narrow actions are offered because they are safe: WhatsApp's downloaded
+media can be cleared (chats stay; refused while WhatsApp runs), and the GUI's
+**Trim VM disk** runs `colima ssh -- sudo fstrim -a`, which lets the sparse
+Colima disk image give back space a Docker prune freed inside the VM. It
+deletes nothing and needs Colima running.
 
 ## Extras
 
