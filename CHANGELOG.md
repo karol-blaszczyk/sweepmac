@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 — 2026-12-21
 
 Finds space the catalogue can't name in advance. Prompted by a 4 GB-free Mac
 where the biggest items were none of the known caches.
