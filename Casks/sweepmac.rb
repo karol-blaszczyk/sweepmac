@@ -13,7 +13,7 @@ cask "sweepmac" do
     strategy :github_latest
   end
 
-  depends_on macos: :big_sur
+  depends_on :macos
 
   # The CLI and GUI ship inside the bundle, so linking them out of it makes the
   # cask cover everything the formula does.
