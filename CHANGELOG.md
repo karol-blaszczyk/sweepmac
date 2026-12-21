@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Cleaning the uv cache no longer sits on "Cleaning" for five minutes when
+  other uv programs are running (`uvx` tools, MCP servers, `uv run` apps hold
+  the cache lock for as long as they run). `uv cache prune` now waits 15 s for
+  the lock, then reports that the cache is in use and keeps it.
 - Releases can be signed with a Developer ID and notarized: the release
   workflow imports the certificate and API key from repository secrets, and
   `packaging/make-app.sh` signs the binaries, app and DMG with the hardened

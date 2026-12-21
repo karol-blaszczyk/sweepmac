@@ -1635,6 +1635,11 @@ fn remove_target_files(t: &Target, path: &Path) -> io::Result<()> {
 /// How long `uv cache prune` may run. It waits on uv's cache lock, so a
 /// long agent run holding the cache must not hang a clean forever.
 const UV_PRUNE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long `uv cache prune` waits for the cache lock (`UV_LOCK_TIMEOUT`).
+/// Long-running uv processes (`uvx` MCP servers, `uv run` apps) hold it for
+/// as long as they run, so without a short limit the prune waits uv's default
+/// five minutes and then fails anyway.
+const UV_LOCK_WAIT_SECS: &str = "15";
 
 /// Find the `uv` binary: `$PATH` first, then the usual install folders a
 /// Finder-launched app's minimal PATH lacks (Homebrew, uv's own installer in
@@ -1665,13 +1670,26 @@ pub fn clean_uv_cache(path: &Path, uv: Option<&Path>) -> io::Result<u64> {
         return Ok(0);
     };
     let mut cmd = Command::new(uv);
-    cmd.args(["cache", "prune", "--cache-dir"]).arg(path);
+    cmd.args(["cache", "prune", "--cache-dir"])
+        .arg(path)
+        .env("UV_LOCK_TIMEOUT", UV_LOCK_WAIT_SECS);
     match output_with_timeout(&mut cmd, UV_PRUNE_TIMEOUT) {
         Some(out) if out.status.success() => Ok(if path.exists() { dir_size(path) } else { 0 }),
-        Some(out) => Err(io::Error::other(format!(
-            "`uv cache prune` failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))),
+        Some(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("waiting for lock") || stderr.contains("currently in-use") {
+                Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "the uv cache is in use by running uv programs (uvx tools, MCP servers, \
+                     `uv run` apps); quit them and clean again",
+                ))
+            } else {
+                Err(io::Error::other(format!(
+                    "`uv cache prune` failed: {}",
+                    stderr.trim()
+                )))
+            }
+        }
         None => Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "`uv cache prune` did not finish (timed out, or could not start)",
@@ -4986,6 +5004,45 @@ mod tests {
         let err = clean_uv_cache(&cache, Some(&uv)).unwrap_err();
         assert!(err.to_string().contains("lock held"), "{err}");
         assert!(cache.join("a").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uv_prune_waits_briefly_for_the_lock_and_says_the_cache_is_in_use() {
+        let dir = scratch_dir("uv-lock");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("a"), b"x").unwrap();
+        // uv's own wording when another uv process holds the cache lock.
+        let uv = fake_uv(
+            &dir,
+            "echo \"lock timeout=$UV_LOCK_TIMEOUT\" >&2\n\
+             echo 'error: Timeout (15s) when waiting for lock on cache' >&2\nexit 2",
+        );
+        let err = clean_uv_cache(&cache, Some(&uv)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        assert!(
+            err.to_string().contains("in use by running uv programs"),
+            "{err}"
+        );
+        assert!(cache.join("a").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uv_prune_is_given_a_short_lock_timeout() {
+        let dir = scratch_dir("uv-lock-env");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let log = dir.join("env");
+        let uv = fake_uv(
+            &dir,
+            &format!("echo \"$UV_LOCK_TIMEOUT\" > '{}'", log.display()),
+        );
+        clean_uv_cache(&cache, Some(&uv)).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap().trim(), UV_LOCK_WAIT_SECS);
         let _ = fs::remove_dir_all(&dir);
     }
 
