@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.1 — 2026-12-21
 
 - Large app data rows in the GUI get the button that fits them: **Open …**
   for the owning app (Unity Hub, Telegram, Codex, Cursor, OrbStack, Docker,
