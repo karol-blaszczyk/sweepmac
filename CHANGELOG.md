@@ -53,6 +53,18 @@ Stops caches ballooning between runs. Prompted by `~/.cache/uv` growing from
   under large app data, report only.
 - Targets can name `parts` (subfolders to clean) and a `note`.
 
+GUI usability pass:
+
+- Low space and oversized caches show inside the storage summary, in amber,
+  with "N GB free after cleaning" beside the free figure. No separate banner
+  or second review button.
+- One grouped cache list replaces "Recommended cleanup" plus groups, so no
+  cache appears twice. Rows under 50 MB fold into "N small items".
+- New **Also on this Mac** section: Docker and simulator totals, and the
+  large app data the CLI already reported (VM disks, chat apps, Codex), each
+  with how to clear it and **Show in Finder**.
+- Explanatory text is larger and higher contrast.
+
 ## v0.3.3 — 2026-10-15
 
 - New `dev` targets: uv cache (`~/.cache/uv`), npx cache (`~/.npm/_npx`),

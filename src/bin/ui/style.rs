@@ -255,11 +255,11 @@ pub fn section_label(ui: &mut egui::Ui, t: &Tokens, text: &str) {
 }
 
 pub fn meta(t: &Tokens, text: impl Into<String>) -> RichText {
-    RichText::new(text.into()).size(T_META).color(t.text_muted)
-}
-
-pub fn body(t: &Tokens, text: impl Into<String>) -> RichText {
-    RichText::new(text.into()).size(T_BODY).color(t.text)
+    // Secondary, not muted: explanatory text must stay readable on the dark
+    // canvas (muted grey at 11 pt fell below comfortable contrast).
+    RichText::new(text.into())
+        .size(T_LABEL)
+        .color(t.text_secondary)
 }
 
 /// The primary call to action.

@@ -69,18 +69,26 @@ pub fn status_pill(ui: &mut egui::Ui, t: &Tokens, text: &str, tint: Color32) {
         });
 }
 
-/// The storage summary: the reclaimable anchor, disk context, and the meter.
-pub fn storage_summary(
-    ui: &mut egui::Ui,
-    t: &Tokens,
-    safe_reclaimable: u64,
-    selected: u64,
-    disk: (u64, u64),
-    scanning: bool,
-) {
+/// What the storage summary shows.
+pub struct Storage<'a> {
+    pub safe_reclaimable: u64,
+    /// Bytes the current selection would free.
+    pub selected: u64,
+    /// `(free, total)`; total 0 when unknown.
+    pub disk: (u64, u64),
+    pub scanning: bool,
+    /// Free space is under sweepmac's low-space limit.
+    pub low_space: bool,
+    /// One line per cache over its size limit.
+    pub oversized: &'a [String],
+}
+
+/// The storage summary: the reclaimable anchor, disk context, the meter and
+/// any crossed limits.
+pub fn storage_summary(ui: &mut egui::Ui, t: &Tokens, s: Storage<'_>) {
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(human(safe_reclaimable))
+            RichText::new(human(s.safe_reclaimable))
                 .size(style::T_HERO)
                 .strong()
                 .color(t.safe),
@@ -91,28 +99,44 @@ pub fn storage_summary(
                 .size(style::T_TITLE)
                 .color(t.text_secondary),
         );
-        if scanning {
+        if s.scanning {
             ui.add_space(4.0);
             ui.add(egui::Spinner::new().size(13.0).color(t.text_muted));
         }
     });
 
-    let (free, total) = disk;
+    let (free, total) = s.disk;
     if total > 0 {
         ui.add_space(10.0);
-        disk_meter(ui, t, free, total, selected);
+        disk_meter(ui, t, free, total, s.selected);
         ui.add_space(6.0);
+        // The words carry the meter's colours, so they double as its legend:
+        // blue = free now, green = free after cleaning the selection.
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(
-                RichText::new(format!("{} free of {}", human(free), human(total)))
-                    .size(style::T_META)
+                RichText::new(format!("{} free", human(free)))
+                    .size(style::T_LABEL)
+                    .strong()
+                    .color(if s.low_space { t.caution } else { t.accent }),
+            );
+            ui.label(
+                RichText::new(format!("of {}", human(total)))
+                    .size(style::T_LABEL)
                     .color(t.text_secondary),
             );
+            if s.low_space {
+                ui.label(
+                    RichText::new("· low on space")
+                        .size(style::T_LABEL)
+                        .color(t.caution),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if selected > 0 {
+                if s.selected > 0 {
                     ui.label(
-                        RichText::new(format!("+{} selected", human(selected)))
-                            .size(style::T_META)
+                        RichText::new(format!("{} free after cleaning", human(free + s.selected)))
+                            .size(style::T_LABEL)
                             .strong()
                             .color(t.safe),
                     );
@@ -120,14 +144,22 @@ pub fn storage_summary(
             });
         });
     }
+    for line in s.oversized {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("{line} — it refills; clean it regularly"))
+                .size(style::T_LABEL)
+                .color(t.caution),
+        );
+    }
 }
 
 /// Neutral, informational capacity meter.
 ///
 /// The track is used storage (neutral), a blue segment is free space, and a
 /// green segment shows what the current selection would add to it. There is no
-/// alarm state: the app has no deliberate critical-disk threshold, so inventing
-/// a red bar here would be telling the user something it doesn't know.
+/// alarm colour in the bar itself: low space is called out in words next to
+/// it (see [`storage_summary`]).
 pub fn disk_meter(ui: &mut egui::Ui, t: &Tokens, free: u64, total: u64, selected: u64) {
     let h = 8.0;
     let width = ui.available_width();

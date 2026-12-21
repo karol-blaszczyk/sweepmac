@@ -25,14 +25,14 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::RichText;
 use sweepmac::{
-    action_enabled, bulk_selectable_keys, clean_build_dir, clean_target, clear_app_media,
+    action_enabled, app_data, bulk_selectable_keys, clean_build_dir, clean_target, clear_app_media,
     clear_other_cache, delete_simulator, dir_size, disk_free, docker_info_with,
     find_big_files_with, find_git_repos_with, find_node_modules_with, find_other_caches,
     find_runaway_logs, home, human, persist_pty_limit, progress_label, pty_status, raise_pty_limit,
     remove_worktree, reveal_in_finder, scan_with, simulator_devices, summarize, target_by_id,
-    threshold_warnings, truncate_log, whatsapp_media, AppMedia, BigFile, DockerImage, DockerInfo,
-    DockerVolume, GitRepo, LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable,
-    SelectionSummary, SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES,
+    threshold_warnings, truncate_log, whatsapp_media, AppDataRow, AppMedia, BigFile, DockerImage,
+    DockerInfo, DockerVolume, GitRepo, LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk,
+    Selectable, SelectionSummary, SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES,
     DEFAULT_CLEAN_CATEGORIES, SIM_IDLE_DAYS,
 };
 
@@ -40,9 +40,8 @@ use ui::style::{self, Tokens};
 use ui::widgets::{self as w, Activity, RowView};
 
 const PTY_TARGET: u64 = 999;
-/// How many recommended rows stay on the first screen before the rest are
-/// folded into their category group.
-const RECOMMENDED_VISIBLE: usize = 5;
+/// Cache rows under this size fold into a "N small items" line in their group.
+const SMALL_ROW_BYTES: u64 = 50 * 1024 * 1024;
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
@@ -217,6 +216,7 @@ enum Msg {
         other: Vec<OtherCache>,
         sim_devices: Vec<SimDevice>,
         whatsapp: Option<AppMedia>,
+        app_data: Vec<AppDataRow>,
     },
     /// The opt-in big-file walk entered a new directory.
     BigProgress(String),
@@ -301,6 +301,8 @@ struct App {
     sim_devices: Vec<SimDevice>,
     /// WhatsApp's downloaded media, when there is any.
     whatsapp: Option<AppMedia>,
+    /// Large app data (VM disks, chat apps, Codex) — report only.
+    app_data: Vec<AppDataRow>,
     /// Large files in personal folders. Opt-in: walked only when asked.
     big_files: Vec<BigFile>,
     big_scanning: bool,
@@ -376,6 +378,7 @@ impl App {
             other_caches: Vec::new(),
             sim_devices: Vec::new(),
             whatsapp: None,
+            app_data: Vec::new(),
             big_files: Vec::new(),
             big_scanning: false,
             big_progress: String::new(),
@@ -461,6 +464,8 @@ impl App {
             let sim_devices = simulator_devices();
             step("Measuring WhatsApp media…");
             let whatsapp = whatsapp_media().filter(|m| m.size > 0);
+            step("Measuring large app data…");
+            let app_data = app_data();
             let _ = tx.send(Msg::Scanned {
                 rows,
                 sims,
@@ -470,6 +475,7 @@ impl App {
                 other,
                 sim_devices,
                 whatsapp,
+                app_data,
             });
             ctx.request_repaint();
         });
@@ -678,23 +684,6 @@ impl App {
         {
             self.selected.insert(cache_key(r.id));
         }
-    }
-
-    /// The recommended rows, largest first. Only default-category caches
-    /// qualify — a manually ticked app cache stays in its own opt-in group
-    /// with its re-download warning, and is never presented as recommended.
-    fn recommended(&self) -> Vec<&Row> {
-        let mut v: Vec<&Row> = self
-            .rows
-            .iter()
-            .filter(|r| {
-                r.size > 0
-                    && DEFAULT_CLEAN_CATEGORIES.contains(&r.category)
-                    && self.selected.contains(&cache_key(r.id))
-            })
-            .collect();
-        v.sort_by_key(|r| std::cmp::Reverse(r.size));
-        v
     }
 
     fn toggle(&mut self, key: String) {
@@ -1391,7 +1380,9 @@ impl App {
                     other,
                     sim_devices,
                     whatsapp,
+                    app_data,
                 } => {
+                    self.app_data = app_data;
                     self.rows = rows;
                     self.sims = sims;
                     self.disk = disk;
@@ -1604,8 +1595,6 @@ struct Effects {
     reveal: Option<PathBuf>,
     /// Open the confirmation for clearing WhatsApp media.
     request_media: bool,
-    /// Open the review step for the current selection (threshold banner).
-    open_review: bool,
 }
 
 /// Display groups for cache categories, in first-screen order.
@@ -1747,13 +1736,26 @@ impl App {
                     self.start_nm_scan();
                 }
                 ui.add_space(14.0);
+                let warnings = self.warnings();
+                let low_space = warnings
+                    .iter()
+                    .any(|w| matches!(w, Warning::LowFreeSpace { .. }));
+                let oversized: Vec<String> = warnings
+                    .iter()
+                    .filter(|w| matches!(w, Warning::TargetOver { .. }))
+                    .map(|w| w.message())
+                    .collect();
                 w::storage_summary(
                     ui,
                     &t,
-                    self.safe_reclaimable(),
-                    self.summary().bytes,
-                    self.disk,
-                    self.phase == Phase::Scanning,
+                    w::Storage {
+                        safe_reclaimable: self.safe_reclaimable(),
+                        selected: self.summary().bytes,
+                        disk: self.disk,
+                        scanning: self.phase == Phase::Scanning,
+                        low_space,
+                        oversized: &oversized,
+                    },
                 );
             });
     }
@@ -1833,19 +1835,16 @@ impl App {
                             }
                         }
 
-                        let warnings = self.warnings();
-                        if !warnings.is_empty() {
-                            fx.open_review = self.threshold_banner(ui, &warnings, can_act);
-                            ui.add_space(style::SECTION_GAP);
-                        }
-                        self.recommended_section(ui, &mut fx);
-                        ui.add_space(style::SECTION_GAP);
                         if !self.logs.is_empty() {
                             self.logs_section(ui, &mut fx);
                             ui.add_space(style::SECTION_GAP);
                         }
+                        self.caches_header(ui);
                         self.cache_groups(ui, &mut fx);
                         ui.add_space(style::SECTION_GAP);
+                        if self.also_on_this_mac(ui, &mut fx) {
+                            ui.add_space(style::SECTION_GAP);
+                        }
                         self.advanced_section(ui, can_act, &mut fx);
                         ui.add_space(style::SECTION_GAP);
                         self.git_section(ui, can_act, &mut fx);
@@ -1990,106 +1989,104 @@ impl App {
                 if let Some(persist) = fx.pty_action {
                     self.run_pty(persist);
                 }
-                if fx.open_review {
-                    self.review = self.build_review();
-                }
             });
     }
 
-    /// 3. Recommended cleanup — the automatically selected regenerable caches.
-    fn recommended_section(&self, ui: &mut egui::Ui, fx: &mut Effects) {
+    /// Caches: one heading for the grouped list below. Regenerable caches in
+    /// the default categories arrive preselected; nothing is listed twice.
+    fn caches_header(&self, ui: &mut egui::Ui) {
         let t = self.tokens;
-        let rec = self.recommended();
-        ui.horizontal(|ui| {
-            style::section_label(ui, &t, "RECOMMENDED CLEANUP");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let bytes: u64 = rec.iter().map(|r| r.size).sum();
-                if bytes > 0 {
-                    ui.label(
-                        RichText::new(human(bytes))
-                            .size(style::T_LABEL)
-                            .strong()
-                            .color(t.safe),
-                    );
-                }
-            });
-        });
+        let has_any = self.rows.iter().any(|r| r.size > 0);
+        style::section_label(ui, &t, "CACHES");
+        ui.add_space(2.0);
+        ui.label(style::meta(
+            &t,
+            if has_any {
+                "Safe ones are ticked: apps rebuild them the next time they need them."
+            } else {
+                "Nothing to reclaim — your caches are clear. They refill as you build, \
+                 install and browse."
+            },
+        ));
         ui.add_space(6.0);
+    }
 
-        if rec.is_empty() {
-            style::group(ui, &t, |ui| {
-                ui.label(style::body(
-                    &t,
-                    "Nothing to reclaim — your caches are clear.",
-                ));
-                ui.label(style::meta(
-                    &t,
-                    "Caches refill as you build, install and browse. Rescan later.",
-                ));
-            });
-            return;
+    /// Space beyond the caches that needs a decision elsewhere: Docker and
+    /// simulators (cleaned under Advanced) and large app data (cleared in the
+    /// owning app; report only). Shown open, because on a full disk this is
+    /// usually where most of the space is. Returns false when there is nothing.
+    fn also_on_this_mac(&self, ui: &mut egui::Ui, fx: &mut Effects) -> bool {
+        let t = self.tokens;
+        let docker = self
+            .docker
+            .as_ref()
+            .map(|d| d.build_cache + d.images + d.containers)
+            .unwrap_or(0);
+        let sims: u64 = self.sim_devices.iter().map(|d| d.size).sum();
+        if self.app_data.is_empty() && docker == 0 && sims == 0 {
+            return false;
         }
-
+        // No section total: Docker's space lives inside the Colima VM disk
+        // listed below, so a sum would count it twice.
+        style::section_label(ui, &t, "ALSO ON THIS MAC");
+        ui.add_space(2.0);
+        let mut parts = Vec::new();
+        if docker > 0 {
+            parts.push(format!("Docker {}", human(docker)));
+        }
+        if sims > 0 {
+            parts.push(format!("simulator devices {}", human(sims)));
+        }
+        if !parts.is_empty() {
+            ui.label(style::meta(
+                &t,
+                format!(
+                    "{}: clean them under Advanced developer cleanup below.",
+                    parts.join(" and ")
+                ),
+            ));
+        }
+        if self.app_data.is_empty() {
+            return true;
+        }
+        ui.label(style::meta(
+            &t,
+            "App data holds your files, messages or VM disks. sweepmac never deletes it; \
+             each line says where to clear it.",
+        ));
+        ui.add_space(6.0);
         style::group(ui, &t, |ui| {
-            for (n, r) in rec.iter().take(RECOMMENDED_VISIBLE).enumerate() {
+            for (n, r) in self.app_data.iter().enumerate() {
                 if n > 0 {
                     ui.add_space(style::ROW_GAP);
                 }
-                let toggled = w::select_row(
+                if w::action_row(
                     ui,
                     &t,
-                    RowView {
-                        name: r.desc,
-                        note: None,
-                        size: r.size,
-                        checked: true,
-                        enabled: true,
-                        locked: false,
-                        lock_note: None,
-                        details: Some(&r.path.to_string_lossy()),
-                        tint: t.accent,
-                    },
-                );
-                if toggled {
-                    fx.toggles.push(cache_key(r.id));
+                    r.label,
+                    Some(r.hint),
+                    r.size,
+                    Some(&r.path.to_string_lossy()),
+                    style::quiet_button(&t, "Show in Finder"),
+                    true,
+                ) {
+                    fx.reveal = Some(r.path.clone());
                 }
             }
-            let hidden = rec.len().saturating_sub(RECOMMENDED_VISIBLE);
-            if hidden > 0 {
-                let bytes: u64 = rec.iter().skip(RECOMMENDED_VISIBLE).map(|r| r.size).sum();
-                ui.add_space(style::ROW_GAP);
-                ui.label(style::meta(
-                    &t,
-                    format!(
-                        "+{hidden} more selected ({}) — listed in the groups below",
-                        human(bytes)
-                    ),
-                ));
-            }
         });
-        ui.add_space(6.0);
-        ui.label(style::meta(
-            &t,
-            "Regenerable caches only. Apps rebuild these the next time they need them.",
-        ));
+        true
     }
 
     /// 4. Cache groups — collapsed unless they hold something selected.
     fn cache_groups(&self, ui: &mut egui::Ui, fx: &mut Effects) {
         let t = self.tokens;
-        let shown: HashSet<&str> = self
-            .recommended()
-            .into_iter()
-            .take(RECOMMENDED_VISIBLE)
-            .map(|r| r.id)
-            .collect();
-
         for (label, cats) in GROUPS {
-            let rows: Vec<&Row> = self
+            let mut rows: Vec<&Row> = self
                 .rows
                 .iter()
-                .filter(|r| cats.contains(&r.category) && r.size > 0 && !shown.contains(r.id))
+                .filter(|r| cats.contains(&r.category) && r.size > 0)
                 .collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.size));
             if rows.is_empty() {
                 continue;
             }
@@ -2131,10 +2128,7 @@ impl App {
                         ));
                         ui.add_space(4.0);
                     }
-                    for (n, r) in rows.iter().enumerate() {
-                        if n > 0 {
-                            ui.add_space(style::ROW_GAP);
-                        }
+                    let cache_row = |ui: &mut egui::Ui, r: &Row, fx: &mut Effects| {
                         let toggled = w::select_row(
                             ui,
                             &t,
@@ -2153,6 +2147,41 @@ impl App {
                         if toggled {
                             fx.toggles.push(cache_key(r.id));
                         }
+                    };
+                    // Tiny rows fold away: they change nothing about the
+                    // total but cost reading. Their ticks still apply.
+                    let (big, small): (Vec<&Row>, Vec<&Row>) =
+                        rows.iter().partition(|r| r.size >= SMALL_ROW_BYTES);
+                    for (n, r) in big.iter().enumerate() {
+                        if n > 0 {
+                            ui.add_space(style::ROW_GAP);
+                        }
+                        cache_row(ui, r, fx);
+                    }
+                    if !small.is_empty() {
+                        let bytes: u64 = small.iter().map(|r| r.size).sum();
+                        if !big.is_empty() {
+                            ui.add_space(style::ROW_GAP);
+                        }
+                        egui::CollapsingHeader::new(style::meta(
+                            &t,
+                            format!(
+                                "{} small item{} · {}",
+                                small.len(),
+                                w::plural(small.len()),
+                                human(bytes)
+                            ),
+                        ))
+                        .id_salt((*label, "small"))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for (n, r) in small.iter().enumerate() {
+                                if n > 0 {
+                                    ui.add_space(style::ROW_GAP);
+                                }
+                                cache_row(ui, r, fx);
+                            }
+                        });
                     }
                 },
             );
@@ -3141,44 +3170,6 @@ impl App {
             self.rows.iter().map(|r| (r.id, r.size)),
             (self.disk.1 > 0).then_some(self.disk.0),
         )
-    }
-
-    /// Banner for crossed thresholds. Returns true when "Review cleanup" was
-    /// clicked: it opens the ordinary review step, never cleans directly.
-    fn threshold_banner(&self, ui: &mut egui::Ui, warnings: &[Warning], can_act: bool) -> bool {
-        let t = self.tokens;
-        let mut review = false;
-        style::tinted_group(ui, &t, t.caution, |ui| {
-            ui.label(
-                RichText::new("Over the limit")
-                    .size(style::T_BODY)
-                    .strong()
-                    .color(t.caution),
-            );
-            ui.add_space(4.0);
-            for w in warnings {
-                ui.label(
-                    RichText::new(w.message())
-                        .size(style::T_META)
-                        .color(t.text_secondary),
-                );
-            }
-            ui.add_space(8.0);
-            let has_selection = !self.summary().is_empty();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        can_act && has_selection,
-                        style::primary_button(&t, "Review cleanup"),
-                    )
-                    .clicked()
-                {
-                    review = true;
-                }
-                ui.label(style::meta(&t, "nothing is deleted until you confirm"));
-            });
-        });
-        review
     }
 
     fn pty_notice(&self, ui: &mut egui::Ui, pty: &PtyStatus, can_act: bool) -> Option<bool> {

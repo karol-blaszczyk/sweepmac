@@ -130,43 +130,46 @@ sweepmac-gui
 
 A single window, ordered by how risky each decision is:
 
-1. **Storage summary** — the anchor: `4.7 GB safely reclaimable`, with
-   `29.5 GB free of 460.4 GB` and a neutral capacity meter that shows free space
-   in blue and what your selection would add in green.
-2. **Over the limit** — a banner, shown only when a cache is over its size
-   limit or free space is under 15 GB, with **Review cleanup** opening the
-   review step for the current selection.
-3. **Recommended cleanup** — the regenerable caches a scan found, already
-   selected. The list stays short; the rest fold into their group below.
-4. **Runaway log files** — shown open whenever a scan finds a log over 256 MB
+1. **Storage summary** — the anchor: `10.7 GB safely reclaimable`, a capacity
+   meter, and `8.5 GB free of 460.4 GB` next to `19.2 GB free after cleaning`
+   (the words use the meter's blue and green, so they double as its legend).
+   Under 15 GB free the free figure turns amber with "low on space"; a cache
+   over its size limit gets its own amber line here.
+2. **Runaway log files** — shown open whenever a scan finds a log over 256 MB
    in a home dotfolder or `~/Library/Application Support`. Never preselected.
    A ticked log is emptied in place, not deleted, so whatever writes it keeps
    running; "still growing" marks one written in the last 10 minutes.
-5. **Cache groups** — Developer / System / App caches, ML models and Python
-   environments, collapsed, each showing its item count and total. App caches,
-   models and Poetry virtualenvs are never preselected.
-   **Other caches** lists folders over 100 MB in `~/Library/Caches` and
-   `~/.cache` that the catalogue doesn't name — opt-in, emptied in place.
-6. **Advanced developer cleanup** — collapsed: Docker build cache, unused
+3. **Caches** — one grouped list (Developer / System / App caches, ML models,
+   Python environments, Other caches), each group showing its item count and
+   total. Safe caches arrive ticked and their groups open; app caches, models
+   and Poetry virtualenvs are never preselected. Rows under 50 MB fold into an
+   "N small items" line. **Other caches** lists folders over 100 MB in
+   `~/Library/Caches` and `~/.cache` that the catalogue doesn't name — opt-in,
+   emptied in place.
+4. **Also on this Mac** — where the rest of the space is: Docker and simulator
+   devices (cleaned under Advanced), and large app data such as VM disks, chat
+   apps and Codex, each with how to clear it in its own app and
+   **Show in Finder**. Report only.
+5. **Advanced developer cleanup** — collapsed: Docker build cache, unused
    images, stopped containers and networks, plus the `node_modules` finder and
    every iOS simulator device with its size and how long it has been unused
    (**Select N unused 30+ days**; a booted device is locked). Per-image removal
    has its own list, with in-use images locked.
-7. **Git worktrees & build caches** — collapsed and empty until you press
+6. **Git worktrees & build caches** — collapsed and empty until you press
    **Scan repositories**. Each worktree shows its branch, its size split into
    build output vs. source, and a verdict. Build directories are ordinary
    selectable rows; a worktree verified safe gets its own **Remove worktree…**
    button; an unsafe one is shown read-only with the reason.
-8. **Big files** — empty until you press **Find big files**: single files of
+7. **Big files** — empty until you press **Find big files**: single files of
    2 GB or more in Movies, Downloads and Desktop, each with **Show in Finder**.
    Report only — sweepmac never deletes them.
-9. **Chat media** — WhatsApp's downloaded media. Never part of Review & Clean:
+8. **Chat media** — WhatsApp's downloaded media. Never part of Review & Clean:
    **Clear media…** opens its own confirmation, and refuses while WhatsApp is
    running. Your chats stay and your phone keeps its own copies.
-10. **Irreversible cleanup** — a separate collapsed danger zone for Docker
+9. **Irreversible cleanup** — a separate collapsed danger zone for Docker
    volumes, which hold real data. These are never included by Review & Clean or
    by any select-all, and deleting them needs its own confirmation.
-11. **Recent activity** — collapsed until something happens, then it opens with
+10. **Recent activity** — collapsed until something happens, then it opens with
    the result and the full output behind a details toggle.
 
 Rows have a checkbox and a size, not a button each. One persistent action bar at
