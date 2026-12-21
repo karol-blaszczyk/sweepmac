@@ -36,4 +36,6 @@ jobs:
           TAP="$(brew --repository)/Library/Taps/karol-blaszczyk/homebrew-sweepmac"
           mkdir -p "$(dirname "$TAP")"
           cp -R "$GITHUB_WORKSPACE" "$TAP"
+          # Homebrew 7 refuses to load casks from a tap nobody has trusted.
+          brew trust --tap karol-blaszczyk/sweepmac
           brew audit --cask --strict karol-blaszczyk/sweepmac/sweepmac
