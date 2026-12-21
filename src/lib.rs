@@ -1788,7 +1788,7 @@ pub const APP_DATA: &[(&str, &str, &str)] = &[
     ),
     (
         "Unity editors",
-        "/Applications/Unity/Hub/Editor",
+        UNITY_EDITORS,
         "Unity Hub → Installs → Uninstall unused versions",
     ),
 ];
@@ -1855,6 +1855,42 @@ pub fn app_data_action(rel: &str, installed: impl Fn(&str) -> bool) -> AppDataAc
     }
 }
 
+/// Where Unity Hub installs editors, one folder per version.
+const UNITY_EDITORS: &str = "/Applications/Unity/Hub/Editor";
+
+/// Hint and action for the Unity editors row. Uninstalling "unused versions"
+/// only makes sense with more than one editor; a single editor is the one
+/// the user's projects open, so the row says so and offers no cleanup.
+pub fn unity_editors_row(
+    editors: usize,
+    hint: &'static str,
+    action: AppDataAction,
+) -> (&'static str, AppDataAction) {
+    if editors <= 1 {
+        (
+            "your only Unity editor; keep it while a project uses it",
+            AppDataAction::Reveal,
+        )
+    } else {
+        (hint, action)
+    }
+}
+
+/// Number of editor versions in a Unity Hub editors folder.
+pub fn count_unity_editors(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    !e.file_name().to_string_lossy().starts_with('.')
+                        && e.file_type().is_ok_and(|t| t.is_dir())
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 /// True when `<name>.app` is in `/Applications` or `~/Applications`.
 pub fn app_installed(name: &str) -> bool {
     let bundle = format!("{name}.app");
@@ -1896,12 +1932,17 @@ pub fn app_data() -> Vec<AppDataRow> {
                 home.join(rel)
             };
             let size = dir_size(&path);
+            let mut action = app_data_action(rel, app_installed);
+            let mut hint = hint;
+            if rel == UNITY_EDITORS {
+                (hint, action) = unity_editors_row(count_unity_editors(&path), hint, action);
+            }
             AppDataRow {
                 label,
                 path,
                 size,
                 hint,
-                action: app_data_action(rel, app_installed),
+                action,
             }
         })
         .collect();
@@ -5046,6 +5087,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn unity_editors_are_counted_by_version_folder() {
+        let dir = scratch_dir("unity-editors");
+        assert_eq!(count_unity_editors(&dir.join("missing")), 0);
+        fs::create_dir_all(dir.join("6000.6.5f1-arm64")).unwrap();
+        fs::write(dir.join(".DS_Store"), b"x").unwrap();
+        assert_eq!(count_unity_editors(&dir), 1);
+        fs::create_dir_all(dir.join("2022.3.10f1")).unwrap();
+        assert_eq!(count_unity_editors(&dir), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // --- poetry split ---
 
     fn fake_pypoetry(home: &Path) -> PathBuf {
@@ -5207,6 +5260,12 @@ mod tests {
             app_data_action("/Applications/Unity/Hub/Editor", none),
             AppDataAction::Reveal
         );
+        // One editor is the one in use: no "uninstall unused versions".
+        let open = AppDataAction::OpenApp("Unity Hub");
+        assert_eq!(unity_editors_row(2, "hub hint", open), ("hub hint", open));
+        let (hint, action) = unity_editors_row(1, "hub hint", open);
+        assert_eq!(action, AppDataAction::Reveal);
+        assert!(hint.contains("only Unity editor"), "{hint}");
         // Your own work and the Claude VM only ever get Finder.
         for rel in [
             ".codex/visualizations",

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The Unity editors row no longer suggests uninstalling unused versions when
+  only one editor is installed: it says it is your only editor and offers
+  Show in Finder instead of Open Unity Hub.
 - Cleaning the uv cache no longer sits on "Cleaning" for five minutes when
   other uv programs are running (`uvx` tools, MCP servers, `uv run` apps hold
   the cache lock for as long as they run). `uv cache prune` now waits 15 s for
