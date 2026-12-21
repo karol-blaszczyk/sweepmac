@@ -877,6 +877,7 @@ impl App {
         thread::spawn(move || {
             let mut freed = 0u64;
             let mut failures = 0usize;
+            let mut first_failure: Option<String> = None;
             let mut ran = 0usize;
             let count = jobs.len();
             for (i, job) in jobs.into_iter().enumerate() {
@@ -910,7 +911,14 @@ impl App {
                                 let _ = tx
                                     .send(Msg::Log(format!("  cleaned {desc} ({})", human(gone))));
                             }
-                            _ => {
+                            Some(Err(e)) => {
+                                failures += 1;
+                                let _ = tx.send(Msg::Log(format!("  FAILED to clean {desc}: {e}")));
+                                if failures == 1 {
+                                    first_failure = Some(format!("{desc}: {e}"));
+                                }
+                            }
+                            None => {
                                 failures += 1;
                                 let _ = tx.send(Msg::Log(format!("  FAILED to clean {desc}")));
                             }
@@ -1077,11 +1085,15 @@ impl App {
                     format!("Cleaned {count} item{}", w::plural(count))
                 }
             } else {
-                format!(
+                let head = format!(
                     "{failures} of {count} item{} failed · {} reclaimed",
                     w::plural(count),
                     human(freed)
-                )
+                );
+                match (failures, &first_failure) {
+                    (1, Some(why)) => format!("{head} · {why}"),
+                    _ => head,
+                }
             };
             let _ = tx.send(Msg::Done {
                 freed,

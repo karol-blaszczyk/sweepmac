@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A failed cache clean in the GUI now says why, in the activity log and, when
+  one item failed, in the summary line (for example "the uv cache is in use by
+  running uv programs"). It used to say only "FAILED to clean".
+
 ## v0.4.2 — 2026-12-21
 
 - The Unity editors row no longer suggests uninstalling unused versions when
