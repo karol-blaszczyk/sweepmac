@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Releases can be signed with a Developer ID and notarized: the release
+  workflow imports the certificate and API key from repository secrets, and
+  `packaging/make-app.sh` signs the binaries, app and DMG with the hardened
+  runtime, notarizes the DMG and staples the ticket. Without the secrets the
+  app is now sealed with a proper ad-hoc signature instead of the linker's
+  per-binary one, which Gatekeeper reported as "code has no resources but
+  signature indicates they must be present".
+
 ## v0.4.1 — 2026-12-21
 
 - Large app data rows in the GUI get the button that fits them: **Open …**

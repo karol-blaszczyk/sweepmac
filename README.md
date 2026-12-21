@@ -49,9 +49,11 @@ That drops `sweepmac.app` in `/Applications` (the menu-bar agent) and puts the
 one command gets you all three front-ends. `brew upgrade --cask sweepmac`
 updates it; `brew uninstall --cask sweepmac` removes it cleanly.
 
-The DMG behind the cask is **not signed or notarized**, so the first launch
-needs one extra step: open it once from Finder with right-click → **Open**, or
-allow it under **System Settings → Privacy & Security → "Open Anyway"**.
+Releases up to v0.4.1 are **not signed or notarized**, so the first launch
+needs one extra step: when macOS blocks it, choose **Done** (not "Move to
+Trash"), then allow it under **System Settings → Privacy & Security →
+"Open Anyway"**. A release built with the signing secrets below is signed with
+a Developer ID and notarized, and opens without that step.
 
 ### Homebrew formula — CLI only
 
@@ -330,6 +332,21 @@ Long macOS uptimes with heavy terminal/tmux/IDE use can exhaust the default
 pty limit. `sweepmac fix-pty` raises `kern.tty.ptmx_max` (prompts for an admin
 password via the native macOS dialog); `--persist` also writes it to
 `/etc/sysctl.conf` so it survives reboots.
+
+## Signing releases
+
+`packaging/make-app.sh` signs and notarizes when it is given a Developer ID
+(see the comment at its top); without one it seals the app with an ad-hoc
+signature, fine for local use. The release workflow reads these repository
+secrets, and builds ad-hoc signed (with a warning) while they are missing:
+
+| Secret | What it holds |
+|--------|---------------|
+| `MACOS_CERT_P12` | A **Developer ID Application** certificate and its private key, exported as `.p12`, base64-encoded |
+| `MACOS_CERT_PASSWORD` | The password chosen when exporting that `.p12` |
+| `NOTARY_KEY_P8` | An App Store Connect API key (`.p8`, Developer role or higher), base64-encoded |
+| `NOTARY_KEY_ID` | That key's ID |
+| `NOTARY_ISSUER_ID` | The issuer ID shown above the keys in App Store Connect |
 
 ## Adding a target
 
