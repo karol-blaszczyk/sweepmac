@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Clicking **Open sweepmac** or a warning in the menu bar brings the window
+  it already opened to the front instead of starting another one. Each click
+  used to open a new window, and every window rescanned the disk at once.
+- Scans are faster: catalogue caches are measured eight at a time, and the
+  window lists them as soon as they are measured while logs, simulators and
+  app data are measured alongside, each on its own thread.
 - A failed cache clean in the GUI now says why, in the activity log and, when
   one item failed, in the summary line (for example "the uv cache is in use by
   running uv programs"). It used to say only "FAILED to clean".

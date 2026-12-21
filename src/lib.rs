@@ -604,6 +604,9 @@ pub fn scan(categories: &[&str]) -> io::Result<Vec<ScanRow>> {
     scan_with(categories, &mut |_, _, _| {})
 }
 
+/// How many catalogue targets [`scan_with`] measures at once.
+const SCAN_THREADS: usize = 8;
+
 /// Same as [`scan`], calling `on_progress(done, total, desc)` before each
 /// target is measured — the measurement itself (`dir_size`) can take a while
 /// on a near-full disk, so a caller can show which one is in flight.
@@ -617,19 +620,39 @@ pub fn scan_with(
         .filter(|t| categories.contains(&t.category))
         .collect();
     let total = targets.len();
+    // Walking folders waits on the disk, not the CPU, and a cold walk of a big
+    // cache takes seconds: measure several at once. `on_progress` runs here,
+    // once per finished target, so callers need not be thread-safe.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel::<ScanRow>();
     let mut rows = Vec::with_capacity(total);
-    for (done, t) in targets.into_iter().enumerate() {
-        on_progress(done, total, t.desc);
-        let path = home.join(t.rel);
-        let size = t.measure(&path);
-        rows.push(ScanRow {
-            id: t.id,
-            category: t.category,
-            desc: t.desc,
-            path,
-            size,
-        });
-    }
+    thread::scope(|scope| {
+        for _ in 0..SCAN_THREADS.min(total) {
+            let tx = tx.clone();
+            let (next, targets, home) = (&next, &targets, &home);
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(t) = targets.get(i) else { break };
+                let path = home.join(t.rel);
+                let size = t.measure(&path);
+                let row = ScanRow {
+                    id: t.id,
+                    category: t.category,
+                    desc: t.desc,
+                    path,
+                    size,
+                };
+                if tx.send(row).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        for (done, row) in rx.iter().enumerate() {
+            on_progress(done, total, row.desc);
+            rows.push(row);
+        }
+    });
     rows.sort_by_key(|r| std::cmp::Reverse(r.size));
     Ok(rows)
 }
@@ -1852,6 +1875,28 @@ pub fn app_data_action(rel: &str, installed: impl Fn(&str) -> bool) -> AppDataAc
         Some(&(_, AppDataAction::OpenApp(app))) if !installed(app) => AppDataAction::Reveal,
         Some(&(_, action)) => action,
         None => AppDataAction::Reveal,
+    }
+}
+
+/// Set by the menu bar on the window it launches. Such a window reads
+/// requests from stdin, one per line: `show` (come to the front) or
+/// `show review` (and open the review step).
+pub const FROM_TRAY_ENV: &str = "SWEEPMAC_FROM_TRAY";
+
+/// A request the menu bar sends to its window. See [`FROM_TRAY_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRequest {
+    Show,
+    ShowReview,
+}
+
+impl WindowRequest {
+    pub fn parse(line: &str) -> Option<Self> {
+        match line.trim() {
+            "show" => Some(Self::Show),
+            "show review" => Some(Self::ShowReview),
+            _ => None,
+        }
     }
 }
 
@@ -5097,6 +5142,16 @@ mod tests {
         fs::create_dir_all(dir.join("2022.3.10f1")).unwrap();
         assert_eq!(count_unity_editors(&dir), 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_requests_parse_one_per_line() {
+        assert_eq!(WindowRequest::parse("show\n"), Some(WindowRequest::Show));
+        assert_eq!(
+            WindowRequest::parse("show review"),
+            Some(WindowRequest::ShowReview)
+        );
+        assert_eq!(WindowRequest::parse("rm -rf"), None);
     }
 
     // --- poetry split ---

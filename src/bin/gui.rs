@@ -33,8 +33,8 @@ use sweepmac::{
     target_by_id, threshold_warnings, trim_colima_disk, truncate_log, whatsapp_media,
     AppDataAction, AppDataRow, AppMedia, BigFile, DockerImage, DockerInfo, DockerVolume, GitRepo,
     LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable, SelectionSummary,
-    SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES,
-    SIM_IDLE_DAYS,
+    SimDevice, Warning, WindowRequest, Worktree, WorktreeKind, ALL_CATEGORIES,
+    DEFAULT_CLEAN_CATEGORIES, FROM_TRAY_ENV, SIM_IDLE_DAYS,
 };
 
 use ui::style::{self, Tokens};
@@ -75,6 +75,27 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+/// When the menu bar launched this window, read its requests from stdin so a
+/// second click brings this window forward instead of opening another.
+fn listen_to_tray(ctx: &egui::Context) -> Option<Receiver<WindowRequest>> {
+    std::env::var_os(FROM_TRAY_ENV)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if let Some(req) = WindowRequest::parse(&line) {
+                if tx.send(req).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        }
+    });
+    Some(rx)
 }
 
 /// Follow the system appearance when macOS reports one; dark otherwise.
@@ -208,10 +229,13 @@ enum DockerAction {
 }
 
 enum Msg {
-    Scanned {
+    /// The catalogue is measured: show the caches while the rest runs.
+    CachesScanned {
         rows: Vec<Row>,
-        sims: u64,
         disk: (u64, u64),
+    },
+    Scanned {
+        sims: u64,
         pty: Option<PtyStatus>,
         logs: Vec<LogFile>,
         other: Vec<OtherCache>,
@@ -319,6 +343,8 @@ struct App {
     review: Option<Review>,
     /// Set by `--review`: open the review step as soon as a scan has run.
     review_on_open: bool,
+    /// Requests from the menu bar that launched this window.
+    window_rx: Option<Receiver<WindowRequest>>,
     danger: Option<Danger>,
     /// Gate on the danger dialog — the user must acknowledge explicitly.
     danger_ack: bool,
@@ -360,6 +386,7 @@ impl App {
             tokens,
             mark,
             review_on_open,
+            window_rx: None,
             phase: Phase::Idle,
             rows: Vec::new(),
             sims: 0,
@@ -407,6 +434,7 @@ impl App {
             git_rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
         };
+        app.window_rx = listen_to_tray(&app.ctx);
         app.start_scan();
         app.start_nm_scan();
         app.start_docker_scan();
@@ -422,63 +450,63 @@ impl App {
         self.rx = Some(rx);
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let progress_ctx = ctx.clone();
-            let rows = scan_with(ALL_CATEGORIES, &mut |done, total, desc| {
-                let _ = progress_tx.send(Msg::ScanProgress(progress_label(
-                    "Measuring",
-                    done,
-                    total,
-                    desc,
-                )));
-                progress_ctx.request_repaint();
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| Row {
-                id: r.id,
-                category: r.category,
-                desc: r.desc,
-                path: r.path,
-                size: r.size,
-            })
-            .collect();
-            // Simulator size only; Docker is scanned separately (it is slow).
-            let _ = tx.send(Msg::ScanProgress("Measuring iOS simulators…".into()));
-            ctx.request_repaint();
-            let sims = home()
-                .ok()
-                .map(|h| h.join("Library/Developer/CoreSimulator"))
-                .filter(|p| p.exists())
-                .map(|p| dir_size(&p))
-                .unwrap_or(0);
-            // Beyond the catalogue: found by walking, never preselected.
-            let step = |s: &str| {
-                let _ = tx.send(Msg::ScanProgress(s.into()));
+            // The slower finds (logs, unlisted caches, simulators, app data)
+            // run alongside the catalogue scan, each on its own thread, so the
+            // whole scan takes about as long as its slowest part.
+            thread::scope(|scope| {
+                let sims = scope.spawn(|| {
+                    home()
+                        .ok()
+                        .map(|h| h.join("Library/Developer/CoreSimulator"))
+                        .filter(|p| p.exists())
+                        .map(|p| dir_size(&p))
+                        .unwrap_or(0)
+                });
+                let logs = scope.spawn(find_runaway_logs);
+                let other = scope.spawn(find_other_caches);
+                let sim_devices = scope.spawn(simulator_devices);
+                let whatsapp = scope.spawn(|| whatsapp_media().filter(|m| m.size > 0));
+                let app_data = scope.spawn(app_data);
+
+                let progress_tx = tx.clone();
+                let progress_ctx = ctx.clone();
+                let rows: Vec<Row> = scan_with(ALL_CATEGORIES, &mut |done, total, desc| {
+                    let _ = progress_tx.send(Msg::ScanProgress(progress_label(
+                        "Measured", done, total, desc,
+                    )));
+                    progress_ctx.request_repaint();
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| Row {
+                    id: r.id,
+                    category: r.category,
+                    desc: r.desc,
+                    path: r.path,
+                    size: r.size,
+                })
+                .collect();
+                // Show the caches now; the rest fills in when it lands.
+                let _ = tx.send(Msg::CachesScanned {
+                    rows,
+                    disk: disk_free().unwrap_or((0, 0)),
+                });
+                let _ = tx.send(Msg::ScanProgress(
+                    "Measuring logs, simulators and app data…".into(),
+                ));
                 ctx.request_repaint();
-            };
-            step("Looking for runaway log files…");
-            let logs = find_runaway_logs();
-            step("Looking for caches outside the catalogue…");
-            let other = find_other_caches();
-            step("Listing simulator devices…");
-            let sim_devices = simulator_devices();
-            step("Measuring WhatsApp media…");
-            let whatsapp = whatsapp_media().filter(|m| m.size > 0);
-            step("Measuring large app data…");
-            let app_data = app_data();
-            let _ = tx.send(Msg::Scanned {
-                rows,
-                sims,
-                disk: disk_free().unwrap_or((0, 0)),
-                pty: pty_status(),
-                logs,
-                other,
-                sim_devices,
-                whatsapp,
-                app_data,
+
+                let _ = tx.send(Msg::Scanned {
+                    sims: sims.join().unwrap_or(0),
+                    pty: pty_status(),
+                    logs: logs.join().unwrap_or_default(),
+                    other: other.join().unwrap_or_default(),
+                    sim_devices: sim_devices.join().unwrap_or_default(),
+                    whatsapp: whatsapp.join().unwrap_or(None),
+                    app_data: app_data.join().unwrap_or_default(),
+                });
+                ctx.request_repaint();
             });
-            ctx.request_repaint();
         });
     }
 
@@ -676,6 +704,25 @@ impl App {
     /// Preselect the regenerable caches a scan found. Re-derives only the
     /// cache portion of the selection — Advanced ticks (docker/nm/sims) are the
     /// user's own choices and survive a rescan.
+    /// Bring the window forward for each menu bar request; open the review
+    /// step for `show review` (now, or once the scan in flight lands).
+    fn handle_window_requests(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.window_rx else { return };
+        let requests: Vec<WindowRequest> = rx.try_iter().collect();
+        for req in requests {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if req == WindowRequest::ShowReview {
+                if self.phase == Phase::Idle {
+                    self.review = self.build_review();
+                } else {
+                    self.review_on_open = true;
+                }
+            }
+        }
+    }
+
     fn apply_recommended_selection(&mut self) {
         self.selected.retain(|k| !k.starts_with("cache:"));
         for r in self
@@ -1425,10 +1472,13 @@ impl App {
                         self.status = s;
                     }
                 }
+                Msg::CachesScanned { rows, disk } => {
+                    self.rows = rows;
+                    self.disk = disk;
+                    self.apply_recommended_selection();
+                }
                 Msg::Scanned {
-                    rows,
                     sims,
-                    disk,
                     pty,
                     logs,
                     other,
@@ -1437,9 +1487,7 @@ impl App {
                     app_data,
                 } => {
                     self.app_data = app_data;
-                    self.rows = rows;
                     self.sims = sims;
-                    self.disk = disk;
                     self.pty = pty;
                     // Drop ticks for items that are gone (emptied, deleted).
                     let live: HashSet<String> = logs
@@ -1465,7 +1513,6 @@ impl App {
                             format!("{} safely reclaimable", human(self.safe_reclaimable()));
                     }
                     self.last_scan = Some(Instant::now());
-                    self.apply_recommended_selection();
                     self.rx = None;
                     if std::mem::take(&mut self.review_on_open) {
                         self.review = self.build_review();
@@ -1745,6 +1792,7 @@ fn load_mark(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_window_requests(ctx);
         self.poll();
         if self.phase != Phase::Idle {
             ctx.request_repaint();

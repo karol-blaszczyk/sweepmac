@@ -10,7 +10,10 @@
 //! thread (where the menu lives, since menu items are not `Send`) via the tao
 //! event loop.
 
-use std::process::Command;
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+use std::io::Write;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 
 use tao::event::{Event, StartCause};
@@ -320,24 +323,49 @@ fn spawn_scan(proxy: &EventLoopProxy<UserEvent>) {
     });
 }
 
-/// Launch the full window, preferring the binary next to us. With `review`, ask
-/// it to open on the review step for the recommended selection.
+/// The window this menu bar started, with a pipe to ask it to come forward.
+static WINDOW: Mutex<Option<(Child, ChildStdin)>> = Mutex::new(None);
+
+/// Show the full window. If the one we started is still open, ask it (over
+/// its stdin) to come to the front, on the review step with `review`; only
+/// otherwise launch a new one, preferring the binary next to us. Launching a
+/// fresh window on every click left several open, each rescanning the disk.
 fn open_window(review: bool) {
-    let run = |program: &std::ffi::OsStr| -> bool {
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((child, stdin)) = window.as_mut() {
+        let alive = matches!(child.try_wait(), Ok(None));
+        let line = if review { "show review\n" } else { "show\n" };
+        if alive
+            && stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.flush())
+                .is_ok()
+        {
+            // macOS lets the app the user just clicked hand focus over, but
+            // not a background app take it, so the menu bar activates it.
+            if let Some(app) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(child.id() as i32)
+            {
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+            }
+            return;
+        }
+    }
+    let run = |program: &std::ffi::OsStr| -> Option<(Child, ChildStdin)> {
         let mut cmd = Command::new(program);
         if review {
             cmd.arg("--review");
         }
-        cmd.spawn().is_ok()
+        cmd.env(sweepmac::FROM_TRAY_ENV, "1").stdin(Stdio::piped());
+        let mut child = cmd.spawn().ok()?;
+        let stdin = child.stdin.take()?;
+        Some((child, stdin))
     };
     let sibling = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("sweepmac-gui")))
         .filter(|p| p.exists());
-    if let Some(path) = sibling {
-        if run(path.as_os_str()) {
-            return;
-        }
-    }
-    run(std::ffi::OsStr::new("sweepmac-gui"));
+    *window = sibling
+        .and_then(|path| run(path.as_os_str()))
+        .or_else(|| run(std::ffi::OsStr::new("sweepmac-gui")));
 }
