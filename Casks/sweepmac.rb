@@ -1,6 +1,6 @@
 cask "sweepmac" do
-  version "0.4.1"
-  sha256 "c1db3eebd05562be663669ce47b42883ee3e68dea3cc960c2cffcd70a953263c"
+  version "0.4.2"
+  sha256 "69552b62abf0275fd831393f98e03bdb20419aa55a9594ecd760560892d44e09"
 
   url "https://github.com/karol-blaszczyk/sweepmac/releases/download/v#{version}/sweepmac.dmg",
       verified: "github.com/karol-blaszczyk/sweepmac/"
