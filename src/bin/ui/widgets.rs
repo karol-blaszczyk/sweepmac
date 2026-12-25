@@ -586,7 +586,13 @@ pub fn activity_section(
                         ui.label(style::meta(t, format!("{label} · {secs}s")));
                     } else if let Some(last) = entries.last() {
                         let tint = if last.ok { t.safe } else { t.danger };
-                        ui.label(RichText::new(&last.summary).size(style::T_META).color(tint));
+                        // One line: a long failure reason would run over the title.
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&last.summary).size(style::T_META).color(tint),
+                            )
+                            .truncate(),
+                        );
                     } else {
                         ui.label(style::meta(t, "nothing yet"));
                     }
@@ -631,17 +637,20 @@ pub fn activity_section(
                                 ui.add_space(4.0);
                             }
                             let tint = if e.ok { t.safe } else { t.danger };
-                            ui.horizontal(|ui| {
+                            ui.horizontal_top(|ui| {
                                 ui.label(
                                     RichText::new(if e.ok { "Done" } else { "Failed" })
                                         .size(style::T_META)
                                         .strong()
                                         .color(tint),
                                 );
-                                ui.label(
-                                    RichText::new(&e.summary)
-                                        .size(style::T_META)
-                                        .color(t.text_secondary),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&e.summary)
+                                            .size(style::T_META)
+                                            .color(t.text_secondary),
+                                    )
+                                    .wrap(),
                                 );
                             });
                             if !e.detail.is_empty() {

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Cleaning the uv cache works while uv programs are running. `uv cache prune`
+  can't get the cache lock then, so sweepmac removes the cached environments
+  that no running process uses and keeps the rest.
+- The uv cache size no longer counts APFS clones, which share their disk space
+  with other files. One cache was listed as 4.4 GB when deleting all of it
+  would have freed 0.4 GB.
+- A long failure message in Recent activity no longer draws over the section
+  title or runs off the window: the header shortens it, the entry wraps.
+
 ## v0.4.3 — 2026-12-21
 
 - Clicking **Open sweepmac** or a warning in the menu bar brings the window

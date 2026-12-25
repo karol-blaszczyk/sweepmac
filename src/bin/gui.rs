@@ -3822,4 +3822,51 @@ mod tests {
         // No prune summary at all: nothing to report on.
         assert!(!reclaimed_nothing(&["some other output".to_string()]));
     }
+
+    #[test]
+    fn a_long_failure_stays_inside_recent_activity() {
+        let entries = [Activity {
+            ok: false,
+            summary: "1 of 1 item failed · 0 B reclaimed · ".to_string()
+                + &"long reason ".repeat(20),
+            detail: Vec::new(),
+        }];
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 700.0));
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        // Several passes, so the section's opening animation finishes.
+        for pass in 0..20 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(pass)),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    w::activity_section(ui, &style::Tokens::dark(), &entries, true, None, &[]);
+                });
+            });
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        let title = texts
+            .iter()
+            .find(|(t, _)| t == "Recent activity")
+            .unwrap()
+            .1;
+        let reasons: Vec<_> = texts.iter().filter(|(t, _)| t.contains("failed")).collect();
+        assert_eq!(reasons.len(), 2, "header and entry: {texts:?}");
+        for (_, r) in reasons {
+            assert!(screen.contains_rect(*r), "{r:?} leaves the window");
+            assert!(!r.intersects(title), "{r:?} covers the title {title:?}");
+        }
+    }
 }

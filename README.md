@@ -247,7 +247,11 @@ in two weeks of agent runs. Every scan (CLI, GUI, menu bar) flags:
 Limits live in `SIZE_THRESHOLDS` and `LOW_FREE_SPACE_BYTES` in
 [src/lib.rs](src/lib.rs). Cleaning `uv` runs `uv cache prune` when `uv` is on
 `PATH` (or in Homebrew, `~/.local/bin`, `~/.cargo/bin`), which keeps entries
-installed environments still use; without uv the folder is deleted.
+installed environments still use; without uv the folder is deleted. While uv
+programs are running (`uvx` tools, MCP servers, `uv run` apps) prune can't get
+the cache lock, so sweepmac removes only the cached environments no process is
+using. The size shown for `uv` is what cleaning can free: files shared with
+your project venvs (APFS clones) are left out, so it is lower than `du`.
 
 `sweepmac schedule on` installs a LaunchAgent
 (`~/Library/LaunchAgents/dev.sweepmac.check.plist`) that runs

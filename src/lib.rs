@@ -148,6 +148,9 @@ impl Target {
     /// Size on disk of what this target would clean under `path` (its
     /// resolved `rel`).
     pub fn measure(&self, path: &Path) -> u64 {
+        if self.id == "uv" {
+            return freeable_size(path);
+        }
         if self.parts.is_empty() {
             if path.exists() {
                 dir_size(path)
@@ -1608,6 +1611,144 @@ fn dir_size_inner(path: &Path, seen: &mut std::collections::HashSet<(u64, u64)>)
     total
 }
 
+/// The bytes deleting `path` would really free on APFS. uv fills environments
+/// with clones of its cached files, and clones share their blocks: a cache that
+/// `du` calls 4.4 GB can hold 0.4 GB of its own. A set of clones counts once,
+/// and only when every clone is inside `path`; one outside it (a project's
+/// `.venv`) keeps the blocks allocated.
+pub fn freeable_size(path: &Path) -> u64 {
+    let mut tally = CloneTally::default();
+    tally.add(path);
+    tally.total
+        + tally
+            .clones
+            .values()
+            .filter(|c| c.seen >= c.refs)
+            .map(|c| c.bytes)
+            .sum::<u64>()
+}
+
+struct CloneSet {
+    seen: u32,
+    refs: u32,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct CloneTally {
+    /// Bytes that belong to no clone set.
+    total: u64,
+    clones: std::collections::HashMap<u64, CloneSet>,
+    hard_links: std::collections::HashSet<(u64, u64)>,
+}
+
+impl CloneTally {
+    fn add(&mut self, path: &Path) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let bytes = meta.blocks() * 512;
+        if meta.is_dir() {
+            self.total += bytes;
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                self.add(&entry.path());
+            }
+            return;
+        }
+        if meta.nlink() > 1 && !self.hard_links.insert((meta.dev(), meta.ino())) {
+            return;
+        }
+        match clone_info(path) {
+            Some((id, refs)) if refs > 1 => {
+                self.clones
+                    .entry(id)
+                    .or_insert(CloneSet {
+                        seen: 0,
+                        refs,
+                        bytes,
+                    })
+                    .seen += 1;
+            }
+            _ => self.total += bytes,
+        }
+    }
+}
+
+/// A file's APFS clone id and how many files share it, or `None` where the
+/// volume does not report them.
+#[cfg(target_os = "macos")]
+fn clone_info(path: &Path) -> Option<(u64, u32)> {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    // From <sys/attr.h>, declared here to keep the crate free of libc.
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+    #[repr(C, packed(4))]
+    #[derive(Default)]
+    struct Reply {
+        length: u32,
+        clone_id: u64,
+        refs: u32,
+    }
+    extern "C" {
+        fn getattrlist(
+            path: *const c_char,
+            attrs: *mut c_void,
+            buf: *mut c_void,
+            size: usize,
+            options: u32,
+        ) -> c_int;
+    }
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMNEXT_CLONEID: u32 = 0x100;
+    const ATTR_CMNEXT_CLONE_REFCNT: u32 = 0x1000;
+    const FSOPT_NOFOLLOW: u32 = 0x1;
+    const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x20;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut attrs = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_CLONE_REFCNT,
+    };
+    let mut reply = Reply::default();
+    let size = std::mem::size_of::<Reply>();
+    // SAFETY: both pointers are to live, correctly laid out structs, `size` is
+    // the reply's own size, and `c_path` is NUL-terminated.
+    let rc = unsafe {
+        getattrlist(
+            c_path.as_ptr(),
+            (&mut attrs as *mut AttrList).cast(),
+            (&mut reply as *mut Reply).cast(),
+            size,
+            FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    let (length, id, refs) = (reply.length, reply.clone_id, reply.refs);
+    (rc == 0 && length as usize == size && id != 0).then_some((id, refs))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_info(_path: &Path) -> Option<(u64, u32)> {
+    None
+}
+
 /// Clean a target and return the bytes left behind: 0 when its files were
 /// removed, or what a tool's own prune chose to keep (`uv cache prune` keeps
 /// what installed environments still use). Callers report
@@ -1682,8 +1823,10 @@ pub fn uv_bin() -> Option<PathBuf> {
 /// Clean the uv cache at `path`. With a `uv` binary, run
 /// `uv cache prune --cache-dir <path>`, which removes only entries no
 /// environment uses, and return what it kept. Without one, delete the folder
-/// like any other cache. A prune that fails or times out is an error, not a
-/// silent fallback: uv may be mid-install against that cache.
+/// like any other cache. When running uv programs hold the cache lock, remove
+/// only the environments no process uses (see [`remove_idle_uv_envs`]). Never
+/// `prune --force`: it deletes the environments running programs load from.
+/// Any other failure is an error, not a silent fallback.
 pub fn clean_uv_cache(path: &Path, uv: Option<&Path>) -> io::Result<u64> {
     if !path.exists() {
         return Ok(0);
@@ -1697,14 +1840,22 @@ pub fn clean_uv_cache(path: &Path, uv: Option<&Path>) -> io::Result<u64> {
         .arg(path)
         .env("UV_LOCK_TIMEOUT", UV_LOCK_WAIT_SECS);
     match output_with_timeout(&mut cmd, UV_PRUNE_TIMEOUT) {
-        Some(out) if out.status.success() => Ok(if path.exists() { dir_size(path) } else { 0 }),
+        Some(out) if out.status.success() => Ok(freeable_size(path)),
         Some(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains("waiting for lock") || stderr.contains("currently in-use") {
+                let removed = match running_commands() {
+                    Some(running) => remove_idle_uv_envs(path, &running, UV_ENV_MIN_IDLE)?,
+                    None => 0,
+                };
+                if removed > 0 {
+                    return Ok(freeable_size(path));
+                }
                 Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
                     "the uv cache is in use by running uv programs (uvx tools, MCP servers, \
-                     `uv run` apps); quit them and clean again",
+                     `uv run` apps) and nothing in it is safe to remove now; quit them and \
+                     clean again",
                 ))
             } else {
                 Err(io::Error::other(format!(
@@ -1718,6 +1869,128 @@ pub fn clean_uv_cache(path: &Path, uv: Option<&Path>) -> io::Result<u64> {
             "`uv cache prune` did not finish (timed out, or could not start)",
         )),
     }
+}
+
+/// Environments younger than this are left alone: uv may still be filling them.
+const UV_ENV_MIN_IDLE: Duration = Duration::from_secs(60 * 60);
+
+/// Every process's command line and environment, as one text. The environment
+/// matters: `uv run --with` names its cached environment only in the child's
+/// `PATH`. `None` when that can't be read for everything uv started, so callers
+/// must assume "in use".
+fn running_commands() -> Option<String> {
+    let mut cmd = Command::new("/bin/ps");
+    cmd.args(["-axwwE", "-o", "pid=,ppid=,ucomm=,command="]);
+    let out = output_with_timeout(&mut cmd, Duration::from_secs(15))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.success() && text.contains(" PATH=") && !uv_child_is_hidden(&text)).then_some(text)
+}
+
+/// Whether a program uv started keeps its environment from `ps -E`, as
+/// Apple-signed ones do (`uv run --with x bash script.sh`): it may use a cached
+/// environment without showing it. `ps` holds `pid ppid ucomm command` lines.
+fn uv_child_is_hidden(ps: &str) -> bool {
+    let mut uv_pids = std::collections::HashSet::new();
+    let mut procs: Vec<(u32, bool)> = Vec::new();
+    for line in ps.lines() {
+        let mut words = line.split_whitespace();
+        let mut number = || words.next().and_then(|w| w.parse::<u32>().ok());
+        if let (Some(pid), Some(ppid)) = (number(), number()) {
+            if words.next() == Some("uv") {
+                uv_pids.insert(pid);
+            }
+            procs.push((ppid, false));
+        }
+        // An argument with a newline continues on the next line.
+        if let Some(last) = procs.last_mut() {
+            last.1 |= line.contains(" PATH=") || line.starts_with("PATH=");
+        }
+    }
+    procs
+        .iter()
+        .any(|(ppid, shows_env)| uv_pids.contains(ppid) && !shows_env)
+}
+
+/// Remove the uv cache's environments that `running` (see
+/// [`running_commands`]) does not mention and that are older than `min_idle`,
+/// and return how many went. uv rebuilds one when it is next needed.
+///
+/// `environments-v*` holds script environments (folders with a `pyvenv.cfg`)
+/// and, one level down, links to `uvx` environments in `archive-v*`. Wheels in
+/// `archive-v*` that no such link points to are never touched.
+fn remove_idle_uv_envs(cache: &Path, running: &str, min_idle: Duration) -> io::Result<usize> {
+    let idle = |p: &Path| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+        let old = fs::symlink_metadata(p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= min_idle));
+        old && name.is_some_and(|n| !running.contains(&n))
+    };
+    let is_link = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+    let cache = fs::canonicalize(cache)?;
+    let mut doomed: Vec<PathBuf> = Vec::new();
+    let mut links: Vec<PathBuf> = Vec::new();
+    for bucket in fs::read_dir(&cache)?.flatten() {
+        let is_envs = bucket
+            .file_name()
+            .to_string_lossy()
+            .starts_with("environments-v");
+        if !is_envs || is_link(&bucket.path()) {
+            continue;
+        }
+        for entry in fs::read_dir(bucket.path())?.flatten() {
+            let env = entry.path();
+            if is_link(&env) || !env.is_dir() {
+                continue;
+            }
+            if env.join("pyvenv.cfg").is_file() {
+                if idle(&env) {
+                    doomed.push(env);
+                }
+                continue;
+            }
+            for link in fs::read_dir(&env)?.flatten().map(|e| e.path()) {
+                if !is_link(&link) || !idle(&link) {
+                    continue;
+                }
+                let Ok(target) = fs::canonicalize(&link) else {
+                    continue;
+                };
+                // Only an environment directly inside this cache's archive.
+                let in_archive = target.parent().is_some_and(|dir| {
+                    dir.parent() == Some(cache.as_path())
+                        && dir
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with("archive-v"))
+                });
+                if in_archive && target.join("pyvenv.cfg").is_file() && idle(&target) {
+                    links.push(link);
+                    if !doomed.contains(&target) {
+                        doomed.push(target);
+                    }
+                }
+            }
+        }
+    }
+    if doomed.is_empty() {
+        return Ok(0);
+    }
+    // Move everything aside first, then delete: a uv program starting now finds
+    // an environment whole or missing (and rebuilds it), never half-deleted.
+    let trash = cache.join(format!(".sweepmac-{}", std::process::id()));
+    fs::create_dir_all(&trash)?;
+    for link in &links {
+        fs::remove_file(link)?;
+    }
+    let mut moved = Ok(());
+    for (i, env) in doomed.iter().enumerate() {
+        moved = fs::rename(env, trash.join(i.to_string()));
+        if moved.is_err() {
+            break;
+        }
+    }
+    fs::remove_dir_all(&trash)?;
+    moved.map(|()| doomed.len())
 }
 
 /// Informational extras (Docker, iOS simulators) — reported, not part of the
@@ -5074,7 +5347,7 @@ mod tests {
         );
         assert!(cache.join("in-use").exists());
         assert!(!cache.join("unused").exists());
-        assert_eq!(left, dir_size(&cache));
+        assert_eq!(left, freeable_size(&cache));
         assert!(left > 0);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5113,6 +5386,137 @@ mod tests {
             "{err}"
         );
         assert!(cache.join("a").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A uv cache with a script env, a `uvx` env and a plain wheel.
+    #[cfg(unix)]
+    fn fake_uv_cache(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let cache = dir.join("cache");
+        for env in [
+            "environments-v2/script-aaaa1111",
+            "environments-v2/script-bbbb2222",
+            "archive-v0/ToolIdleToolIdle",
+            "archive-v0/ToolBusyToolBusy",
+        ] {
+            fs::create_dir_all(cache.join(env)).unwrap();
+            fs::write(cache.join(env).join("pyvenv.cfg"), vec![b'x'; 8192]).unwrap();
+        }
+        fs::create_dir_all(cache.join("archive-v0/WheelWheelWheel0")).unwrap();
+        fs::write(cache.join("archive-v0/WheelWheelWheel0/w.py"), b"x").unwrap();
+        let bucket = cache.join("environments-v2/cccc3333");
+        fs::create_dir_all(&bucket).unwrap();
+        symlink("../../archive-v0/ToolIdleToolIdle", bucket.join("link1")).unwrap();
+        symlink("../../archive-v0/ToolBusyToolBusy", bucket.join("link2")).unwrap();
+        symlink("../../archive-v0/WheelWheelWheel0", bucket.join("link3")).unwrap();
+        cache
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_uv_envs_go_and_running_ones_stay() {
+        let dir = scratch_dir("uv-idle");
+        let cache = fake_uv_cache(&dir);
+        let running = "/c/environments-v2/script-bbbb2222/bin/python3 a.py\n\
+                       node x.js PATH=/c/archive-v0/ToolBusyToolBusy/bin:/bin";
+        assert_eq!(
+            remove_idle_uv_envs(&cache, running, Duration::from_secs(3600)).unwrap(),
+            0,
+            "fresh environments may still be installing"
+        );
+        assert_eq!(
+            remove_idle_uv_envs(&cache, running, Duration::ZERO).unwrap(),
+            2
+        );
+        let has = |p: &str| fs::symlink_metadata(cache.join(p)).is_ok();
+        assert!(!has("environments-v2/script-aaaa1111"));
+        assert!(!has("archive-v0/ToolIdleToolIdle"));
+        assert!(!has("environments-v2/cccc3333/link1"));
+        assert!(has("environments-v2/script-bbbb2222/pyvenv.cfg"));
+        assert!(has("archive-v0/ToolBusyToolBusy/pyvenv.cfg"));
+        assert!(has("environments-v2/cccc3333/link2"));
+        assert!(has("archive-v0/WheelWheelWheel0/w.py"), "wheels stay");
+        assert!(!has(&format!(".sweepmac-{}", std::process::id())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Not a test: the process `a_locked_uv_cache_…` starts. Apple's own
+    /// programs would not do, because `ps -E` hides their environment.
+    #[test]
+    #[ignore = "helper process for another test"]
+    fn helper_process_that_waits() {
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_uv_child_without_a_visible_environment_is_noticed() {
+        let seen = "  10     1 uv     uv run a.py HOME=/h PATH=/bin\n  \
+                    11    10 python3.13 python -c import os\nprint(1) PATH=/bin\n  \
+                    12     1 bash   bash x.sh\n";
+        assert!(!uv_child_is_hidden(seen), "bash is not uv's child");
+        let hidden = format!("{seen}  13    10 bash   bash y.sh\n");
+        assert!(uv_child_is_hidden(&hidden));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_uv_cache_is_cleaned_around_running_programs() {
+        let dir = scratch_dir("uv-locked-clean");
+        let cache = fake_uv_cache(&dir);
+        // Age every entry past UV_ENV_MIN_IDLE, links included.
+        assert!(Command::new("/bin/sh")
+            .arg("-c")
+            .arg("find \"$0\" -exec touch -h -t 202001010000 {} +")
+            .arg(&cache)
+            .status()
+            .unwrap()
+            .success());
+        // A real process that names one environment only in its PATH.
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::helper_process_that_waits"])
+            .stdout(Stdio::null())
+            .env("PATH", cache.join("archive-v0/ToolBusyToolBusy/bin"))
+            .spawn()
+            .unwrap();
+        let uv = fake_uv(
+            &dir,
+            "echo 'error: Timeout (15s) when waiting for lock on cache' >&2\nexit 2",
+        );
+        let result = clean_uv_cache(&cache, Some(&uv));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(result.unwrap(), freeable_size(&cache));
+        assert!(cache
+            .join("archive-v0/ToolBusyToolBusy/pyvenv.cfg")
+            .exists());
+        assert!(!cache.join("archive-v0/ToolIdleToolIdle").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn freeable_size_ignores_blocks_shared_with_clones() {
+        let dir = scratch_dir("clones");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let empty = freeable_size(&cache);
+        const MB: u64 = 1024 * 1024;
+        fs::write(cache.join("a"), vec![7u8; MB as usize]).unwrap();
+        let clone = |to: &Path| {
+            assert!(Command::new("/bin/cp")
+                .arg("-c")
+                .arg(cache.join("a"))
+                .arg(to)
+                .status()
+                .unwrap()
+                .success());
+        };
+        clone(&cache.join("b"));
+        assert_eq!(freeable_size(&cache) - empty, MB, "clones count once");
+        assert_eq!(dir_size(&cache) - empty, 2 * MB);
+        clone(&dir.join("outside"));
+        assert_eq!(freeable_size(&cache), empty, "a clone outside keeps them");
         let _ = fs::remove_dir_all(&dir);
     }
 
