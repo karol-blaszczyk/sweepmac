@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.4 — 2026-12-25
 
 - The Claude desktop VM image row has a **Delete image…** button. After its own
   confirmation it quits Claude, waits for the VM to stop and deletes the
