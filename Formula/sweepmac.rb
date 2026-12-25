@@ -3,8 +3,8 @@ class Sweepmac < Formula
   homepage "https://github.com/karol-blaszczyk/sweepmac"
   url "https://github.com/karol-blaszczyk/sweepmac.git",
       using: :git,
-      tag:   "v0.4.3"
-  version "0.4.3"
+      tag:   "v0.4.4"
+  version "0.4.4"
   license "MIT"
   head "https://github.com/karol-blaszczyk/sweepmac.git", using: :git, branch: "main"
 
