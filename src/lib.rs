@@ -2046,7 +2046,7 @@ pub const APP_DATA: &[(&str, &str, &str)] = &[
     (
         "Claude desktop VM image",
         "Library/Application Support/Claude/vm_bundles",
-        "re-downloads on next use; quit Claude, then delete the folder",
+        "Claude rebuilds the image when it next needs it; delete it in the sweepmac window",
     ),
     (
         "Cursor editor state (state.vscdb)",
@@ -2108,6 +2108,9 @@ pub enum AppDataAction {
     /// `fstrim` inside the Colima VM, which hands blocks freed by a Docker
     /// prune back to macOS (see [`trim_colima_disk`]). Deletes nothing.
     TrimColima,
+    /// Quit Claude and delete its unpacked VM image (see
+    /// [`delete_claude_vm_image`]), behind its own confirmation.
+    DeleteClaudeVm,
 }
 
 /// The action for each [`APP_DATA`] path that has one better than
@@ -2127,6 +2130,10 @@ const APP_DATA_ACTIONS: &[(&str, AppDataAction)] = &[
         AppDataAction::OpenApp("Cursor"),
     ),
     (".colima/_lima", AppDataAction::TrimColima),
+    (
+        "Library/Application Support/Claude/vm_bundles",
+        AppDataAction::DeleteClaudeVm,
+    ),
     (
         "Library/Group Containers/HUAQ24HBR6.dev.orbstack",
         AppDataAction::OpenApp("OrbStack"),
@@ -3873,6 +3880,75 @@ pub fn clear_app_media(media: &AppMedia) -> Result<(), String> {
     clear_dir_contents(&media.path).map_err(|e| e.to_string())
 }
 
+/// The Claude desktop app's VM bundle, relative to `$HOME`.
+const CLAUDE_VM_REL: &str = "Library/Application Support/Claude/vm_bundles/claudevm.bundle";
+
+/// The VM files Claude unpacks from its compressed copy (`rootfs.img.zst`),
+/// the same ones its own "reinstall" deletes. Everything else in the bundle
+/// stays: `sessiondata.img` holds the user's session data.
+const CLAUDE_VM_FILES: &[&str] = &["rootfs.img", "vmlinuz", "initrd", "initrd-micro"];
+
+fn claude_vm_files(bundle: &Path) -> Vec<PathBuf> {
+    CLAUDE_VM_FILES
+        .iter()
+        .map(|f| bundle.join(f))
+        .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+        .collect()
+}
+
+/// Claude's VM bundle and the bytes [`delete_claude_vm_image`] would free,
+/// when there is an unpacked image. Read-only.
+pub fn claude_vm_image() -> Option<(PathBuf, u64)> {
+    let bundle = home().ok()?.join(CLAUDE_VM_REL);
+    let size = claude_vm_files(&bundle).iter().map(|p| dir_size(p)).sum();
+    (size > 0).then_some((bundle, size))
+}
+
+/// Whether any process has one of `files` open. An error when `lsof` can't
+/// tell, so callers don't delete on a guess.
+fn files_in_use(files: &[PathBuf]) -> Result<bool, String> {
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let mut cmd = Command::new("/usr/sbin/lsof");
+    cmd.args(["-w", "-t", "--"]).args(files);
+    let out = output_with_timeout(&mut cmd, Duration::from_secs(30))
+        .ok_or("could not check whether the files are in use")?;
+    // lsof exits 1 both for "nobody has them open" and for errors, which it
+    // explains on stderr.
+    if !out.stdout.is_empty() {
+        Ok(true)
+    } else if out.stderr.is_empty() {
+        Ok(false)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Delete Claude's unpacked VM image and return the bytes freed, waiting up to
+/// `wait` for the VM to let go of it. Refuses while any process has it open.
+pub fn delete_claude_vm_image(bundle: &Path, wait: Duration) -> Result<u64, String> {
+    let files = claude_vm_files(bundle);
+    let deadline = Instant::now() + wait;
+    while files_in_use(&files)? {
+        if Instant::now() >= deadline {
+            return Err("Claude's VM is still running, so nothing was deleted".into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    let mut freed = 0;
+    for file in &files {
+        let size = dir_size(file);
+        fs::remove_file(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        freed += size;
+        // Its version stamp goes too, so Claude unpacks the file again.
+        if let Some(name) = file.file_name() {
+            let _ = fs::remove_file(bundle.join(format!(".{}.origin", name.to_string_lossy())));
+        }
+    }
+    Ok(freed)
+}
+
 /// Single files at least this big are reported.
 pub const BIG_FILE_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -5211,6 +5287,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_vm_image_goes_only_when_unused_and_session_data_stays() {
+        let dir = scratch_dir("claude-vm");
+        for f in [
+            "rootfs.img",
+            ".rootfs.img.origin",
+            "vmlinuz",
+            "rootfs.img.zst",
+            ".rootfs.img.zst.origin",
+            "sessiondata.img",
+            "machineIdentifier",
+        ] {
+            fs::write(dir.join(f), vec![1u8; 8192]).unwrap();
+        }
+        let open = fs::File::open(dir.join("rootfs.img")).unwrap();
+        assert!(delete_claude_vm_image(&dir, Duration::ZERO).is_err());
+        assert!(dir.join("vmlinuz").exists(), "all or nothing");
+        drop(open);
+        assert_eq!(
+            delete_claude_vm_image(&dir, Duration::from_secs(5)).unwrap(),
+            2 * 8192
+        );
+        let mut left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".rootfs.img.zst.origin",
+                "machineIdentifier",
+                "rootfs.img.zst",
+                "sessiondata.img"
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn big_files_are_reported_and_bundles_measured_whole() {
         let root = scratch_dir("big");
@@ -5725,13 +5841,15 @@ mod tests {
         let (hint, action) = unity_editors_row(1, "hub hint", open);
         assert_eq!(action, AppDataAction::Reveal);
         assert!(hint.contains("only Unity editor"), "{hint}");
-        // Your own work and the Claude VM only ever get Finder.
-        for rel in [
-            ".codex/visualizations",
-            "Library/Application Support/Claude/vm_bundles",
-        ] {
-            assert_eq!(app_data_action(rel, all), AppDataAction::Reveal);
-        }
+        assert_eq!(
+            app_data_action("Library/Application Support/Claude/vm_bundles", none),
+            AppDataAction::DeleteClaudeVm
+        );
+        // Your own work only ever gets Finder.
+        assert_eq!(
+            app_data_action(".codex/visualizations", all),
+            AppDataAction::Reveal
+        );
     }
 
     #[test]

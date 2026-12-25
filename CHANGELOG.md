@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The Claude desktop VM image row has a **Delete image…** button. After its own
+  confirmation it quits Claude, waits for the VM to stop and deletes the
+  unpacked image (8 GB on one Mac). Session data stays. The old hint said to
+  delete the whole folder, which would have removed that too.
 - Cleaning the uv cache works while uv programs are running. `uv cache prune`
   can't get the cache lock then, so sweepmac removes the cached environments
   that no running process uses and keeps the rest.

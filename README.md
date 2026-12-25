@@ -153,7 +153,8 @@ A single window, ordered by how risky each decision is:
    apps and Codex, each with how to clear it. Its button goes to the right
    place: **Open Unity Hub** / **Open Telegram** / **Open Codex** (when
    installed), **Clear media…** for WhatsApp (its own confirmation, media
-   only), **Trim VM disk** for Colima, and **Show in Finder** for the rest.
+   only), **Trim VM disk** for Colima, **Delete image…** for the Claude VM (its
+   own confirmation, quits Claude first), and **Show in Finder** for the rest.
 5. **Advanced developer cleanup** — collapsed: Docker build cache, unused
    images, stopped containers and networks, plus the `node_modules` finder and
    every iOS simulator device with its size and how long it has been unused
@@ -261,17 +262,20 @@ notification; it never deletes. `sweepmac schedule off` removes it.
 ## App data sweepmac only reports
 
 Some big folders hold your data, not caches, so the scan lists them with a hint
-and never deletes them: Telegram and WhatsApp, the Claude desktop VM image,
-Cursor state, Colima/OrbStack/Docker Desktop VMs, Unity editors, simulator
-runtimes, and Codex's chat history (`~/.codex/sessions`) and thread
-workspaces (`~/.codex/visualizations`, the files each Codex thread created,
-such as a whole project).
+and never deletes them: Telegram and WhatsApp, Cursor state,
+Colima/OrbStack/Docker Desktop VMs, Unity editors, simulator runtimes, and
+Codex's chat history (`~/.codex/sessions`) and thread workspaces
+(`~/.codex/visualizations`, the files each Codex thread created, such as a
+whole project).
 
-Two narrow actions are offered because they are safe: WhatsApp's downloaded
+Three narrow actions are offered because they are safe: WhatsApp's downloaded
 media can be cleared (chats stay; refused while WhatsApp runs), and the GUI's
 **Trim VM disk** runs `colima ssh -- sudo fstrim -a`, which lets the sparse
 Colima disk image give back space a Docker prune freed inside the VM. It
-deletes nothing and needs Colima running.
+deletes nothing and needs Colima running. The GUI's **Delete image…** on the
+Claude desktop VM quits Claude, waits for the VM to stop, and deletes the
+unpacked VM files. It keeps `sessiondata.img` (your sessions) and the compressed
+copy, from which Claude rebuilds the image when it next needs it.
 
 ## Extras
 

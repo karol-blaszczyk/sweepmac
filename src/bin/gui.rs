@@ -24,13 +24,14 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::RichText;
+use objc2_app_kit::NSRunningApplication;
 use sweepmac::{
-    action_enabled, app_data, bulk_selectable_keys, clean_build_dir, clean_target, clear_app_media,
-    clear_other_cache, delete_simulator, dir_size, disk_free, docker_info_with,
-    find_big_files_with, find_git_repos_with, find_node_modules_with, find_other_caches,
-    find_runaway_logs, home, human, open_app, persist_pty_limit, progress_label, pty_status,
-    raise_pty_limit, remove_worktree, reveal_in_finder, scan_with, simulator_devices, summarize,
-    target_by_id, threshold_warnings, trim_colima_disk, truncate_log, whatsapp_media,
+    action_enabled, app_data, bulk_selectable_keys, claude_vm_image, clean_build_dir, clean_target,
+    clear_app_media, clear_other_cache, delete_claude_vm_image, delete_simulator, dir_size,
+    disk_free, docker_info_with, find_big_files_with, find_git_repos_with, find_node_modules_with,
+    find_other_caches, find_runaway_logs, home, human, open_app, persist_pty_limit, progress_label,
+    pty_status, raise_pty_limit, remove_worktree, reveal_in_finder, scan_with, simulator_devices,
+    summarize, target_by_id, threshold_warnings, trim_colima_disk, truncate_log, whatsapp_media,
     AppDataAction, AppDataRow, AppMedia, BigFile, DockerImage, DockerInfo, DockerVolume, GitRepo,
     LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable, SelectionSummary,
     SimDevice, Warning, WindowRequest, Worktree, WorktreeKind, ALL_CATEGORIES,
@@ -209,6 +210,8 @@ enum Danger {
     DockerVolumes { names: Vec<String>, total: u64 },
     /// Clear a chat app's downloaded media — personal data, not a cache.
     AppMedia { media: AppMedia },
+    /// Quit Claude, which ends its running sessions, and delete its VM image.
+    ClaudeVm { bundle: PathBuf, size: u64 },
 }
 
 /// Removing one git worktree. Individual opt-in by design: this is never part
@@ -1166,6 +1169,7 @@ impl App {
         let ctx = self.ctx.clone();
         let cancel = Arc::clone(&self.cancel);
         match d {
+            Danger::ClaudeVm { bundle, .. } => self.run_delete_claude_vm(bundle, tx),
             Danger::DockerVolumes { names, total } => {
                 self.status = format!(
                     "Deleting {} volume{} permanently…",
@@ -1225,6 +1229,36 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Quit Claude, then delete its VM image once the VM has let go of it.
+    fn run_delete_claude_vm(&mut self, bundle: PathBuf, tx: Sender<Msg>) {
+        self.status = "Quitting Claude…".into();
+        let ctx = self.ctx.clone();
+        let cancel = Arc::clone(&self.cancel);
+        thread::spawn(move || {
+            let _ = tx.send(Msg::Log("quit Claude".into()));
+            ctx.request_repaint();
+            let result = quit_app("Claude", CLAUDE_QUIT_WAIT, &cancel).and_then(|()| {
+                let _ = tx.send(Msg::Log(format!("delete VM image in {}", bundle.display())));
+                ctx.request_repaint();
+                delete_claude_vm_image(&bundle, CLAUDE_VM_STOP_WAIT)
+            });
+            let (ok, freed, summary) = match result {
+                Ok(n) => (true, n, format!("Deleted Claude's VM image ({})", human(n))),
+                Err(e) => {
+                    let _ = tx.send(Msg::Log(format!("  FAILED: {e}")));
+                    (false, 0, format!("Could not delete Claude's VM image: {e}"))
+                }
+            };
+            let _ = tx.send(Msg::Done {
+                freed,
+                ok,
+                summary,
+                rescan: true,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn run_docker_action(&mut self, a: DockerAction) {
@@ -1700,6 +1734,48 @@ struct Effects {
     open_app: Option<&'static str>,
     /// Trim the Colima VM disk.
     trim_colima: bool,
+    /// Open the confirmation for deleting Claude's VM image.
+    request_claude_vm: bool,
+}
+
+/// How long Claude gets to quit. It may ask the user to confirm first.
+const CLAUDE_QUIT_WAIT: Duration = Duration::from_secs(60);
+/// How long its VM gets to stop after that.
+const CLAUDE_VM_STOP_WAIT: Duration = Duration::from_secs(30);
+
+/// Ask `/Applications/<name>.app` to quit, as Cmd-Q would, and wait until it
+/// has. Never forces it: an app that stays open is an error. An app that isn't
+/// running is fine.
+fn quit_app(name: &str, wait: Duration, cancel: &AtomicBool) -> Result<(), String> {
+    let main_exe = format!("/{name}.app/Contents/MacOS/{name}");
+    let pids = || -> Result<Vec<i32>, String> {
+        let out = Command::new("/bin/ps")
+            .args(["-axww", "-o", "pid=,comm="])
+            .output()
+            .map_err(|e| format!("could not check whether {name} is running: {e}"))?;
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .filter(|(_, exe)| exe.trim().ends_with(&main_exe))
+            .filter_map(|(pid, _)| pid.parse().ok())
+            .collect())
+    };
+    for pid in pids()? {
+        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+            app.terminate();
+        }
+    }
+    let deadline = Instant::now() + wait;
+    while !pids()?.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled, nothing was deleted".into());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{name} is still open, so nothing was deleted"));
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    Ok(())
 }
 
 /// Display groups for cache categories, in first-screen order.
@@ -2100,6 +2176,14 @@ impl App {
                         self.push_activity(false, format!("Could not open {app}: {e}"));
                     }
                 }
+                if fx.request_claude_vm {
+                    if let Some((bundle, size)) = claude_vm_image() {
+                        self.danger_ack = false;
+                        self.danger = Some(Danger::ClaudeVm { bundle, size });
+                    } else {
+                        self.push_activity(true, "Claude's VM image is already deleted".into());
+                    }
+                }
                 if fx.trim_colima {
                     self.run_trim_colima();
                 }
@@ -2165,7 +2249,7 @@ impl App {
         }
         ui.label(style::meta(
             &t,
-            "App data holds your files, messages or VM disks. sweepmac never deletes it; \
+            "App data holds your files, messages or VM disks. sweepmac never deletes your data; \
              each line says where to clear it.",
         ));
         ui.add_space(6.0);
@@ -2183,6 +2267,7 @@ impl App {
                         can_act && self.whatsapp.is_some(),
                     ),
                     AppDataAction::TrimColima => ("Trim VM disk".to_string(), can_act),
+                    AppDataAction::DeleteClaudeVm => ("Delete image…".to_string(), can_act),
                 };
                 if w::action_row(
                     ui,
@@ -2199,6 +2284,7 @@ impl App {
                         AppDataAction::OpenApp(app) => fx.open_app = Some(app),
                         AppDataAction::ClearWhatsAppMedia => fx.request_media = true,
                         AppDataAction::TrimColima => fx.trim_colima = true,
+                        AppDataAction::DeleteClaudeVm => fx.request_claude_vm = true,
                     }
                 }
             }
@@ -3548,6 +3634,20 @@ impl App {
                 vec![(short_home(&media.path), Some(media.size))],
                 "I understand the Mac's copies can't be restored",
                 "Clear media",
+            ),
+            Danger::ClaudeVm { bundle, size } => (
+                "Delete Claude VM image",
+                "Quit Claude and delete its VM image".to_string(),
+                format!(
+                    "Quits Claude if it is open. That stops every reply, Cowork task and Claude \
+                     Code session running in the app. Then deletes {} of VM files. Your session \
+                     data stays. Claude rebuilds the image when it next needs it, which takes \
+                     the space again.",
+                    human(*size)
+                ),
+                vec![(short_home(bundle), Some(*size))],
+                "I understand running Claude sessions will stop",
+                "Quit and delete",
             ),
         };
         egui::Window::new(window)
