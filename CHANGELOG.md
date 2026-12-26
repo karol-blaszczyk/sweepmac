@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- New **Old Claude Code sessions** group (and `-c claude`): the folders Claude
+  Code sessions leave in `/private/tmp/claude-<uid>`, once nothing in them has
+  changed for 2 days. They held 38 GB on one Mac. A folder is locked while a
+  process uses it, or while a Git checkout in it has uncommitted files, stashes
+  or commits that may not be pushed. Never preselected, never in `--all`, and
+  checked again right before deleting.
+- sweepmac says which folders macOS keeps it from reading, with a button that
+  opens the Full Disk Access settings. A blocked Trash used to look empty. The
+  big-file finder says so too when it can't look in Downloads or Desktop.
+
 ## v0.4.4 — 2026-12-25
 
 - The Claude desktop VM image row has a **Delete image…** button. After its own

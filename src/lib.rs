@@ -12,6 +12,12 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod sessions;
+pub use sessions::{
+    find_claude_sessions, remove_claude_session, ClaudeSession, CLAUDE_SESSION_IDLE,
+    CLAUDE_SESSION_MIN_BYTES,
+};
+
 /// Directories where `docker` commonly lives but which GUI apps launched from
 /// Finder/Dock/Spotlight don't inherit (they get a minimal system PATH, not
 /// your shell's). We search these explicitly so the Docker panel isn't
@@ -561,26 +567,27 @@ pub const DEFAULT_CLEAN_CATEGORIES: &[&str] = &["system", "macos", "dev", "xcode
 /// opt-in too, and not even `--all` includes it (see
 /// [`EXPLICIT_ONLY_CATEGORIES`]).
 ///
-/// `logs`, `other`, `git` and `big` have no `TARGETS` entries — they are
-/// discovery categories (see [`DISCOVERY_CATEGORIES`]), handled by
-/// [`find_runaway_logs`], [`find_other_caches`], [`find_git_repos`] and
-/// [`find_big_files_with`]. None is in `DEFAULT_CLEAN_CATEGORIES`: what they
+/// `logs`, `other`, `claude`, `git` and `big` have no `TARGETS` entries — they
+/// are discovery categories (see [`DISCOVERY_CATEGORIES`]), handled by
+/// [`find_runaway_logs`], [`find_other_caches`], [`find_claude_sessions`],
+/// [`find_git_repos`] and [`find_big_files_with`]. None is in `DEFAULT_CLEAN_CATEGORIES`: what they
 /// find is not a known cache, so cleaning it must be asked for. `git` and
 /// `big` are not even scanned unless asked: walking repositories and personal
 /// folders is a departure from the default promise.
 pub const ALL_CATEGORIES: &[&str] = &[
-    "system", "macos", "dev", "xcode", "app", "models", "envs", "logs", "other", "git", "big",
+    "system", "macos", "dev", "xcode", "app", "models", "envs", "logs", "other", "claude", "git",
+    "big",
 ];
 
-/// Categories `--all` leaves out: they hold project environments, not caches,
-/// so cleaning them is always one explicit `-c` away. The GUI never preselects
-/// them either.
-pub const EXPLICIT_ONLY_CATEGORIES: &[&str] = &["envs"];
+/// Categories `--all` leaves out: they hold project environments (`envs`) or
+/// files a Claude Code session made (`claude`), not caches, so cleaning them is
+/// always one explicit `-c` away. The GUI never preselects them either.
+pub const EXPLICIT_ONLY_CATEGORIES: &[&str] = &["envs", "claude"];
 
 /// Discovery categories: found by walking the disk rather than listed in
-/// `TARGETS`. `logs` and `other` are cheap and shown in every scan; `git` and
+/// `TARGETS`. `logs`, `other` and `claude` are shown in every scan; `git` and
 /// `big` walk repositories and personal folders, so they only run when asked.
-pub const DISCOVERY_CATEGORIES: &[&str] = &["logs", "other", "git", "big"];
+pub const DISCOVERY_CATEGORIES: &[&str] = &["logs", "other", "claude", "git", "big"];
 
 /// Categories a bare scan leaves out because they walk places the default
 /// promise says sweepmac does not look (repositories, personal folders).
@@ -2231,6 +2238,74 @@ pub fn open_app(name: &str) -> io::Result<()> {
     } else {
         Err(io::Error::other(format!("could not open {name}")))
     }
+}
+
+/// Where the user allows an app to read protected folders.
+const FULL_DISK_ACCESS_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+
+/// Open System Settings at Privacy & Security → Full Disk Access.
+pub fn open_full_disk_access_settings() -> io::Result<()> {
+    let status = Command::new("open").arg(FULL_DISK_ACCESS_PANE).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("could not open System Settings"))
+    }
+}
+
+/// A folder sweepmac measures but may not read, so its size came out as 0 or
+/// too low.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockedFolder {
+    pub label: &'static str,
+    pub path: PathBuf,
+}
+
+/// Whether `path` is a folder that exists and refuses to be listed.
+fn is_blocked(path: &Path) -> bool {
+    fs::read_dir(path).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// The catalogue and app-data folders sweepmac may not read. macOS keeps some
+/// (the Trash, other apps' data) from apps without Full Disk Access, and
+/// measuring those gives 0, which looks the same as empty. Read-only.
+pub fn blocked_folders() -> Vec<BlockedFolder> {
+    home().map(|h| blocked_folders_in(&h)).unwrap_or_default()
+}
+
+fn blocked_folders_in(home: &Path) -> Vec<BlockedFolder> {
+    let targets = TARGETS
+        .iter()
+        .flat_map(|t| t.claimed_rels().into_iter().map(|rel| (t.desc, rel)));
+    let app_data = APP_DATA
+        .iter()
+        .map(|&(label, rel, _)| (label, rel.to_string()));
+    let media = [("WhatsApp media", WHATSAPP_MEDIA_REL.to_string())];
+    let mut out: Vec<BlockedFolder> = Vec::new();
+    for (label, rel) in targets.chain(app_data).chain(media) {
+        // `join` keeps an absolute `rel` as it is.
+        let path = home.join(rel);
+        if is_blocked(&path) {
+            // "Trash (empty it)" names the action; here only the folder counts.
+            let label = label.split(" (").next().unwrap_or(label);
+            out.push(BlockedFolder { label, path });
+        }
+    }
+    out
+}
+
+/// The [`BIG_FILE_ROOTS`] sweepmac may not read. Asks macOS for access like the
+/// big-file walk does, so only call it after that walk.
+pub fn blocked_big_file_roots() -> Vec<&'static str> {
+    let Ok(home) = home() else {
+        return Vec::new();
+    };
+    BIG_FILE_ROOTS
+        .iter()
+        .copied()
+        .filter(|r| is_blocked(&home.join(r)))
+        .collect()
 }
 
 /// One measured [`APP_DATA`] entry (or the simulator runtimes).
@@ -5047,6 +5122,22 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_refuses_to_be_read_is_reported_and_a_missing_one_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = scratch_dir("blocked");
+        let trash = home.join(".Trash");
+        fs::create_dir_all(&trash).unwrap();
+        assert!(blocked_folders_in(&home).is_empty());
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = blocked_folders_in(&home);
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert_eq!(blocked[0].path, trash);
+        assert_eq!(blocked[0].label, "Trash");
+    }
+
+    #[test]
     fn log_names_are_recognised() {
         for yes in [
             "app.log",
@@ -5711,6 +5802,7 @@ mod tests {
         assert_eq!(t.category, "envs");
         assert!(!DEFAULT_CLEAN_CATEGORIES.contains(&t.category));
         assert!(EXPLICIT_ONLY_CATEGORIES.contains(&t.category));
+        assert!(EXPLICIT_ONLY_CATEGORIES.contains(&"claude"));
         assert!(t.note.contains("poetry install"));
 
         let home = scratch_dir("poetry-venvs");

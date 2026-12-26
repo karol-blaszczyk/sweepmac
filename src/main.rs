@@ -7,14 +7,16 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use sweepmac::{
-    app_data, clean_build_dir, clean_target, clear_app_media, clear_other_cache, delete_simulator,
-    disk_free, extras, find_big_files_with, find_git_repos, find_other_caches, find_runaway_logs,
-    git_available, home, human, install_launch_agent, launch_agent_installed, launch_agent_path,
-    notify, persist_pty_limit, pty_status, raise_pty_limit, remove_worktree, run_docker_prune,
-    run_simctl_prune, scan, simulator_devices, target_by_id, threshold_warnings, truncate_log,
-    uninstall_launch_agent, whatsapp_media, BigFile, GitRepo, LogFile, OtherCache, PtyLevel,
-    SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES, DEFAULT_CLEAN_CATEGORIES,
-    EXPLICIT_ONLY_CATEGORIES, OPT_IN_SCAN_CATEGORIES, SIM_IDLE_DAYS, TARGETS,
+    app_data, blocked_big_file_roots, blocked_folders, clean_build_dir, clean_target,
+    clear_app_media, clear_other_cache, delete_simulator, disk_free, extras, find_big_files_with,
+    find_claude_sessions, find_git_repos, find_other_caches, find_runaway_logs, git_available,
+    home, human, install_launch_agent, launch_agent_installed, launch_agent_path, notify,
+    persist_pty_limit, pty_status, raise_pty_limit, remove_claude_session, remove_worktree,
+    run_docker_prune, run_simctl_prune, scan, simulator_devices, target_by_id, threshold_warnings,
+    truncate_log, uninstall_launch_agent, whatsapp_media, BigFile, ClaudeSession, GitRepo, LogFile,
+    OtherCache, PtyLevel, SimDevice, Warning, Worktree, WorktreeKind, ALL_CATEGORIES,
+    DEFAULT_CLEAN_CATEGORIES, EXPLICIT_ONLY_CATEGORIES, OPT_IN_SCAN_CATEGORIES, SIM_IDLE_DAYS,
+    TARGETS,
 };
 
 const PTY_TARGET: u64 = 999;
@@ -88,12 +90,14 @@ fn main() {
             .filter(|c| !OPT_IN_SCAN_CATEGORIES.contains(c))
             .collect()
     };
-    // Runaway logs and unlisted caches are always *reported* (unless the user
-    // narrowed the scan with -c), so a plain `--clean` still shows them. They
-    // are only *cleaned* when their category is asked for.
+    // Runaway logs, unlisted caches and Claude session folders are always
+    // *reported* (unless the user narrowed the scan with -c), so a plain
+    // `--clean` still shows them. They are only *cleaned* when their category
+    // is asked for.
     let report = |cat: &str| active.contains(&cat) || opts.categories.is_none();
     let clean_logs = opts.clean && active.contains(&"logs");
     let clean_other = opts.clean && active.contains(&"other");
+    let clean_claude = opts.clean && active.contains(&"claude");
 
     let rows = match scan(&active) {
         Ok(r) => r,
@@ -144,6 +148,12 @@ fn main() {
         Vec::new()
     };
     print_other(&others, clean_other);
+    let sessions = if report("claude") {
+        find_claude_sessions()
+    } else {
+        Vec::new()
+    };
+    print_claude(&sessions, clean_claude);
 
     print_extras();
     let sim_days = opts.old_simulators.unwrap_or(SIM_IDLE_DAYS);
@@ -151,8 +161,9 @@ fn main() {
     print_sim_devices(&sims, sim_days);
     print_app_data();
     if active.contains(&"big") {
-        print_big(&find_big_files_with(&mut |_| {}));
+        print_big(&find_big_files_with(&mut |_| {}), &blocked_big_file_roots());
     }
+    print_blocked();
     print_pty();
 
     if !opts.clean {
@@ -173,6 +184,12 @@ fn main() {
     } else {
         0
     };
+    let free_sessions: Vec<&ClaudeSession> = if clean_claude {
+        sessions.iter().filter(|s| s.locked.is_none()).collect()
+    } else {
+        Vec::new()
+    };
+    let claude_bytes: u64 = free_sessions.iter().map(|s| s.size).sum();
     let old_sims: Vec<&SimDevice> = if opts.old_simulators.is_some() {
         sims.iter()
             .filter(|d| !d.booted() && d.idle_days.is_some_and(|n| n >= sim_days))
@@ -191,6 +208,7 @@ fn main() {
         && git_build == 0
         && logs_bytes == 0
         && other_bytes == 0
+        && claude_bytes == 0
         && old_sims.is_empty()
         && media.is_none()
         && !opts.docker
@@ -241,6 +259,13 @@ fn main() {
             "  + clear {} unlisted cache folder(s) ({})",
             others.len(),
             human(other_bytes)
+        );
+    }
+    if claude_bytes > 0 {
+        println!(
+            "  + delete {} old Claude Code session folder(s) and every file in them (up to {})",
+            free_sessions.len(),
+            human(claude_bytes)
         );
     }
 
@@ -323,6 +348,16 @@ fn main() {
                 }
                 Err(e) => eprintln!("  ✗ {:<24} {}", o.label, e),
             }
+        }
+    }
+
+    for s in &free_sessions {
+        match remove_claude_session(&s.path) {
+            Ok(()) => {
+                freed += s.size;
+                println!("  ✓ deleted {:<24} ({})", s.label, human(s.size));
+            }
+            Err(e) => eprintln!("  ✗ {:<24} {}", s.label, e),
         }
     }
 
@@ -412,6 +447,57 @@ fn print_other(others: &[OtherCache], cleaning: bool) {
     }
 }
 
+/// Folders that finished Claude Code sessions left in `/private/tmp`.
+fn print_claude(sessions: &[ClaudeSession], cleaning: bool) {
+    if sessions.is_empty() {
+        return;
+    }
+    let free: u64 = sessions
+        .iter()
+        .filter(|s| s.locked.is_none())
+        .map(|s| s.size)
+        .sum();
+    println!(
+        "\n  Old Claude Code session folders — untouched for 2+ days ({} can go):",
+        human(free)
+    );
+    for s in sessions.iter().take(15) {
+        let lock = s
+            .locked
+            .as_ref()
+            .map(|why| format!("  kept: {why}"))
+            .unwrap_or_default();
+        println!(
+            "  • {:<40} {:>9}  {}d old{lock}",
+            truncate_left(&s.label, 40),
+            human(s.size),
+            s.idle_days
+        );
+    }
+    if sessions.len() > 15 {
+        println!("    ({} more)", sessions.len() - 15);
+    }
+    if !cleaning {
+        println!(
+            "    └ they may hold files a session made for you; look in /private/tmp/claude-*, \
+             then: sweepmac --clean -c claude"
+        );
+    }
+}
+
+/// Folders macOS did not let us measure, so a 0 above isn't read as "empty".
+fn print_blocked() {
+    let blocked = blocked_folders();
+    if blocked.is_empty() {
+        return;
+    }
+    let names: Vec<&str> = blocked.iter().map(|b| b.label).collect();
+    println!(
+        "\n  ⚠ macOS blocked sweepmac from reading: {}\n    └ that space is missing above; allow your terminal in System Settings →\n      Privacy & Security → Full Disk Access",
+        names.join(", ")
+    );
+}
+
 /// Every simulator device, with how long it has been idle.
 fn print_sim_devices(devs: &[SimDevice], days: u64) {
     let shown: Vec<&SimDevice> = devs.iter().filter(|d| d.size > 0).collect();
@@ -456,7 +542,16 @@ fn print_sim_devices(devs: &[SimDevice], days: u64) {
 }
 
 /// Large single files in personal folders. Never deleted by sweepmac.
-fn print_big(files: &[BigFile]) {
+fn print_big(files: &[BigFile], blocked: &[&str]) {
+    if !blocked.is_empty() {
+        println!(
+            "\n  ⚠ macOS blocked sweepmac from looking for big files in: {}",
+            blocked.join(", ")
+        );
+        if files.is_empty() {
+            return;
+        }
+    }
     if files.is_empty() {
         println!("\n  Big files: none of 2 GB or more in Movies, Downloads or Desktop.");
         return;
@@ -981,6 +1076,9 @@ USAGE:
                                     (default {sim_days}); booted ones are kept
     sweepmac --clean -c logs        Empty runaway log files in place
     sweepmac --clean -c other       Clear cache folders not in the catalogue
+    sweepmac --clean -c claude      Delete Claude Code session folders untouched
+                                    for 2+ days (never in --all); ones in use or
+                                    with unpushed Git work are kept
     sweepmac -c big                 Report files over 2 GB in Movies,
                                     Downloads and Desktop (never deleted)
     sweepmac --clean --whatsapp-media
@@ -998,7 +1096,7 @@ USAGE:
 
 OPTIONS:
     -c, --category <csv>   Comma-separated categories: {cats}
-        --all              Include every category but envs (adds app caches, models AND git)
+        --all              Include every category but envs and claude (adds app caches, models AND git)
         --clean            Actually delete (otherwise it's a dry run)
     -y, --yes              Skip the confirmation prompt
         --docker           Run `docker builder/image prune -af`
@@ -1027,6 +1125,10 @@ CATEGORIES:",
     println!(
         "    {:<8} cache folders the catalogue doesn't name (reported by default)",
         "other"
+    );
+    println!(
+        "    {:<8} old Claude Code session folders in /private/tmp (reported by default)",
+        "claude"
     );
     println!(
         "    {:<8} git worktrees + regenerable build dirs (opt-in)",

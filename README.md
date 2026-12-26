@@ -147,7 +147,11 @@ A single window, ordered by how risky each decision is:
    and Poetry virtualenvs are never preselected. Rows under 50 MB fold into an
    "N small items" line. **Other caches** lists folders over 100 MB in
    `~/Library/Caches` and `~/.cache` that the catalogue doesn't name — opt-in,
-   emptied in place.
+   emptied in place. **Old Claude Code sessions** lists the folders sessions
+   left in `/private/tmp`, see [below](#old-claude-code-sessions). When macOS
+   keeps sweepmac from reading a folder (usually the Trash), a notice here names
+   it and opens the **Full Disk Access** settings, because its size would
+   otherwise show as empty.
 4. **Also on this Mac** — where the rest of the space is: Docker and simulator
    devices (cleaned under Advanced), and large app data such as VM disks, chat
    apps and Codex, each with how to clear it. Its button goes to the right
@@ -203,6 +207,7 @@ sweepmac --clean --simulators # also: xcrun simctl delete unavailable
 sweepmac --clean --old-simulators [DAYS]  # delete simulator devices unused for DAYS (default 30)
 sweepmac --clean -c logs      # empty runaway log files (over 256 MB) in place
 sweepmac --clean -c other     # clear cache folders the catalogue doesn't name
+sweepmac --clean -c claude    # delete Claude Code session folders untouched for 2+ days
 sweepmac -c big               # report files over 2 GB in Movies/Downloads/Desktop
 sweepmac --clean --whatsapp-media   # clear WhatsApp's downloaded media (asks separately)
 sweepmac --clean -y           # skip the confirmation prompt
@@ -228,14 +233,33 @@ sweepmac --help
 | `envs`   | Poetry virtualenvs (`~/Library/Caches/pypoetry/virtualenvs`) *(opt-in, never in `--all` — each project needs `poetry install` afterwards)* |
 | `logs`   | Log files over 256 MB in home dotfolders and `~/Library/Application Support`, emptied in place *(reported by every scan, cleaned only when asked)* |
 | `other`  | Folders over 100 MB in `~/Library/Caches` and `~/.cache` that no target names, emptied in place *(reported by every scan, cleaned only when asked)* |
+| `claude` | Claude Code session folders over 10 MB in `/private/tmp/claude-<uid>`, untouched for 2+ days *(reported by every scan, deleted only with `-c claude`, never in `--all`)* |
 | `big`    | Files over 2 GB in Movies, Downloads and Desktop *(opt-in, report only — never deleted)* |
 
 `system`, `macos`, `dev`, and `xcode` are cleaned by default — note that
 includes **emptying the Trash**. `app`, `models`, `logs`, `other`, `git` and
-`big` are opt-in via `--category` or `--all`; `envs` only via `-c envs`, and you can narrow any run with
+`big` are opt-in via `--category` or `--all`; `envs` and `claude` only via `-c envs` / `-c claude`, and you can narrow any run with
 `-c` (e.g. `-c dev,xcode` to leave Trash and logs alone). A bare `sweepmac`
-scan — and a plain `--clean` — reports runaway logs and unlisted caches so they
-can't hide, but still does not walk repositories or personal folders.
+scan — and a plain `--clean` — reports runaway logs, unlisted caches and old
+Claude Code session folders so they can't hide, but still does not walk repositories or personal folders.
+
+## Old Claude Code sessions
+
+Every Claude Code session gets a working folder in `/private/tmp/claude-<uid>`,
+and it stays behind when the session ends. Agents clone repositories there, so
+the folders add up. sweepmac lists one once nothing in it has changed for 2
+days, and locks it when:
+
+- a running process names it, works in it or has a file in it open;
+- a Git checkout in it has uncommitted files, a stash, or commits that no
+  remote-tracking branch has. sweepmac doesn't go online to ask, so a
+  single-branch clone stays locked even after you pushed from it;
+- a worktree somewhere else belongs to a repository in it;
+- any of these checks fails.
+
+The same checks run again right before a folder is deleted. Two things they
+can't see: loose files a session made for you, and a chat that is still open but
+has been quiet for days. Look inside before you tick a folder.
 
 ## Limits and the weekly check
 

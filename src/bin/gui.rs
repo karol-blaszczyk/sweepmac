@@ -26,15 +26,17 @@ use eframe::egui;
 use egui::RichText;
 use objc2_app_kit::NSRunningApplication;
 use sweepmac::{
-    action_enabled, app_data, bulk_selectable_keys, claude_vm_image, clean_build_dir, clean_target,
-    clear_app_media, clear_other_cache, delete_claude_vm_image, delete_simulator, dir_size,
-    disk_free, docker_info_with, find_big_files_with, find_git_repos_with, find_node_modules_with,
-    find_other_caches, find_runaway_logs, home, human, open_app, persist_pty_limit, progress_label,
-    pty_status, raise_pty_limit, remove_worktree, reveal_in_finder, scan_with, simulator_devices,
-    summarize, target_by_id, threshold_warnings, trim_colima_disk, truncate_log, whatsapp_media,
-    AppDataAction, AppDataRow, AppMedia, BigFile, DockerImage, DockerInfo, DockerVolume, GitRepo,
-    LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable, SelectionSummary,
-    SimDevice, Warning, WindowRequest, Worktree, WorktreeKind, ALL_CATEGORIES,
+    action_enabled, app_data, blocked_big_file_roots, blocked_folders, bulk_selectable_keys,
+    claude_vm_image, clean_build_dir, clean_target, clear_app_media, clear_other_cache,
+    delete_claude_vm_image, delete_simulator, dir_size, disk_free, docker_info_with,
+    find_big_files_with, find_claude_sessions, find_git_repos_with, find_node_modules_with,
+    find_other_caches, find_runaway_logs, home, human, open_app, open_full_disk_access_settings,
+    persist_pty_limit, progress_label, pty_status, raise_pty_limit, remove_claude_session,
+    remove_worktree, reveal_in_finder, scan_with, simulator_devices, summarize, target_by_id,
+    threshold_warnings, trim_colima_disk, truncate_log, whatsapp_media, AppDataAction, AppDataRow,
+    AppMedia, BigFile, BlockedFolder, ClaudeSession, DockerImage, DockerInfo, DockerVolume,
+    GitRepo, LogFile, NodeModules, OtherCache, PtyLevel, PtyStatus, Risk, Selectable,
+    SelectionSummary, SimDevice, Warning, WindowRequest, Worktree, WorktreeKind, ALL_CATEGORIES,
     DEFAULT_CLEAN_CATEGORIES, FROM_TRAY_ENV, SIM_IDLE_DAYS,
 };
 
@@ -155,6 +157,12 @@ enum Job {
         path: PathBuf,
         size: u64,
     },
+    /// Delete a leftover Claude Code session folder.
+    ClaudeSession {
+        label: String,
+        path: PathBuf,
+        size: u64,
+    },
     /// `xcrun simctl delete <udid>`.
     SimDevice {
         udid: String,
@@ -172,6 +180,7 @@ impl Job {
             | Job::BuildDir { label, .. }
             | Job::TruncateLog { label, .. }
             | Job::OtherCache { label, .. }
+            | Job::ClaudeSession { label, .. }
             | Job::SimDevice { label, .. } => label.clone(),
             Job::Simulators => "Unavailable iOS simulators".to_string(),
         }
@@ -184,6 +193,7 @@ impl Job {
             | Job::BuildDir { size, .. }
             | Job::TruncateLog { size, .. }
             | Job::OtherCache { size, .. }
+            | Job::ClaudeSession { size, .. }
             | Job::SimDevice { size, .. } => *size,
             // Docker/simctl report their own reclaim; we don't pre-credit it.
             Job::DockerPrune { .. } | Job::Simulators => 0,
@@ -242,13 +252,18 @@ enum Msg {
         pty: Option<PtyStatus>,
         logs: Vec<LogFile>,
         other: Vec<OtherCache>,
+        sessions: Vec<ClaudeSession>,
+        blocked: Vec<BlockedFolder>,
         sim_devices: Vec<SimDevice>,
         whatsapp: Option<AppMedia>,
         app_data: Vec<AppDataRow>,
     },
     /// The opt-in big-file walk entered a new directory.
     BigProgress(String),
-    BigScanned(Vec<BigFile>),
+    BigScanned {
+        found: Vec<BigFile>,
+        blocked: Vec<&'static str>,
+    },
     DockerScanned(Option<DockerInfo>),
     NmScanned(Vec<NodeModules>),
     GitScanned(Vec<GitRepo>),
@@ -325,6 +340,10 @@ struct App {
     logs: Vec<LogFile>,
     /// Cache folders the catalogue doesn't name.
     other_caches: Vec<OtherCache>,
+    /// Folders old Claude Code sessions left behind, largest first.
+    sessions: Vec<ClaudeSession>,
+    /// Folders macOS doesn't let us read, so their size is missing.
+    blocked: Vec<BlockedFolder>,
     /// Every simulator device, largest first.
     sim_devices: Vec<SimDevice>,
     /// WhatsApp's downloaded media, when there is any.
@@ -333,6 +352,7 @@ struct App {
     app_data: Vec<AppDataRow>,
     /// Large files in personal folders. Opt-in: walked only when asked.
     big_files: Vec<BigFile>,
+    big_blocked: Vec<&'static str>,
     big_scanning: bool,
     big_progress: String,
     big_requested: bool,
@@ -407,10 +427,13 @@ impl App {
             git_requested: false,
             logs: Vec::new(),
             other_caches: Vec::new(),
+            sessions: Vec::new(),
+            blocked: Vec::new(),
             sim_devices: Vec::new(),
             whatsapp: None,
             app_data: Vec::new(),
             big_files: Vec::new(),
+            big_blocked: Vec::new(),
             big_scanning: false,
             big_progress: String::new(),
             big_requested: false,
@@ -467,6 +490,7 @@ impl App {
                 });
                 let logs = scope.spawn(find_runaway_logs);
                 let other = scope.spawn(find_other_caches);
+                let sessions = scope.spawn(find_claude_sessions);
                 let sim_devices = scope.spawn(simulator_devices);
                 let whatsapp = scope.spawn(|| whatsapp_media().filter(|m| m.size > 0));
                 let app_data = scope.spawn(app_data);
@@ -495,7 +519,7 @@ impl App {
                     disk: disk_free().unwrap_or((0, 0)),
                 });
                 let _ = tx.send(Msg::ScanProgress(
-                    "Measuring logs, simulators and app data…".into(),
+                    "Measuring logs, sessions, simulators and app data…".into(),
                 ));
                 ctx.request_repaint();
 
@@ -504,6 +528,8 @@ impl App {
                     pty: pty_status(),
                     logs: logs.join().unwrap_or_default(),
                     other: other.join().unwrap_or_default(),
+                    sessions: sessions.join().unwrap_or_default(),
+                    blocked: blocked_folders(),
                     sim_devices: sim_devices.join().unwrap_or_default(),
                     whatsapp: whatsapp.join().unwrap_or(None),
                     app_data: app_data.join().unwrap_or_default(),
@@ -617,7 +643,10 @@ impl App {
                     dir_ctx.request_repaint();
                 }
             });
-            let _ = tx.send(Msg::BigScanned(found));
+            let _ = tx.send(Msg::BigScanned {
+                found,
+                blocked: blocked_big_file_roots(),
+            });
             ctx.request_repaint();
         });
     }
@@ -669,6 +698,12 @@ impl App {
                 o.size,
                 Risk::Conditional,
             ));
+        }
+        for s in &self.sessions {
+            items.push(
+                Selectable::new(session_key(&s.path), s.size, Risk::Conditional)
+                    .locked(s.locked.is_some()),
+            );
         }
         for d in &self.sim_devices {
             items.push(
@@ -873,6 +908,29 @@ impl App {
             }
         }
 
+        // Old Claude Code sessions — never a locked one.
+        let sessions: Vec<&ClaudeSession> = self
+            .sessions
+            .iter()
+            .filter(|s| s.locked.is_none() && self.selected.contains(&session_key(&s.path)))
+            .collect();
+        if !sessions.is_empty() {
+            let bytes: u64 = sessions.iter().map(|s| s.size).sum();
+            groups.push((
+                "Old Claude Code sessions".to_string(),
+                sessions.len(),
+                bytes,
+            ));
+            for s in sessions {
+                keys.push(session_key(&s.path));
+                jobs.push(Job::ClaudeSession {
+                    label: s.label.clone(),
+                    path: s.path.clone(),
+                    size: s.size,
+                });
+            }
+        }
+
         // Simulator devices — never a booted one.
         let devices: Vec<&SimDevice> = self
             .sim_devices
@@ -1046,6 +1104,21 @@ impl App {
                                 freed += size;
                                 let _ = tx
                                     .send(Msg::Log(format!("  cleared {label} ({})", human(size))));
+                            }
+                            Err(e) => {
+                                failures += 1;
+                                let _ = tx.send(Msg::Log(format!("  FAILED {label}: {e}")));
+                            }
+                        }
+                    }
+                    Job::ClaudeSession { label, path, size } => {
+                        let _ = tx.send(Msg::Log(format!("delete {}", path.display())));
+                        ctx.request_repaint();
+                        match remove_claude_session(&path) {
+                            Ok(()) => {
+                                freed += size;
+                                let _ = tx
+                                    .send(Msg::Log(format!("  deleted {label} ({})", human(size))));
                             }
                             Err(e) => {
                                 failures += 1;
@@ -1516,6 +1589,8 @@ impl App {
                     pty,
                     logs,
                     other,
+                    sessions,
+                    blocked,
                     sim_devices,
                     whatsapp,
                     app_data,
@@ -1528,14 +1603,24 @@ impl App {
                         .iter()
                         .map(|l| log_key(&l.path))
                         .chain(other.iter().map(|o| other_key(&o.path)))
+                        .chain(
+                            sessions
+                                .iter()
+                                .filter(|s| s.locked.is_none())
+                                .map(|s| session_key(&s.path)),
+                        )
                         .chain(sim_devices.iter().map(|d| sim_key(&d.udid)))
                         .collect();
                     self.selected.retain(|k| {
-                        !(k.starts_with("log:") || k.starts_with("other:") || k.starts_with("sim:"))
+                        !["log:", "other:", "session:", "sim:"]
+                            .iter()
+                            .any(|p| k.starts_with(p))
                             || live.contains(k)
                     });
                     self.logs = logs;
                     self.other_caches = other;
+                    self.sessions = sessions;
+                    self.blocked = blocked;
                     self.sim_devices = sim_devices;
                     self.whatsapp = whatsapp;
                     // A worker may have started while this scan was in flight;
@@ -1598,7 +1683,7 @@ impl App {
                 | Msg::GitProgress { .. }
                 | Msg::DockerProgress(_)
                 | Msg::BigProgress(_)
-                | Msg::BigScanned(_) => {}
+                | Msg::BigScanned { .. } => {}
             }
         }
 
@@ -1611,8 +1696,9 @@ impl App {
         for msg in big_batch {
             match msg {
                 Msg::BigProgress(s) => self.big_progress = s,
-                Msg::BigScanned(found) => {
+                Msg::BigScanned { found, blocked } => {
                     self.big_files = found;
+                    self.big_blocked = blocked;
                     self.big_scanning = false;
                     self.big_progress.clear();
                     self.big_rx = None;
@@ -1736,6 +1822,8 @@ struct Effects {
     trim_colima: bool,
     /// Open the confirmation for deleting Claude's VM image.
     request_claude_vm: bool,
+    /// Open System Settings at Full Disk Access.
+    open_privacy: bool,
 }
 
 /// How long Claude gets to quit. It may ask the user to confirm first.
@@ -1807,6 +1895,9 @@ fn log_key(p: &std::path::Path) -> String {
 }
 fn other_key(p: &std::path::Path) -> String {
     format!("other:{}", p.display())
+}
+fn session_key(p: &std::path::Path) -> String {
+    format!("session:{}", p.display())
 }
 fn sim_key(udid: &str) -> String {
     format!("sim:{udid}")
@@ -2022,6 +2113,7 @@ impl App {
                             ui.add_space(style::SECTION_GAP);
                         }
                         self.caches_header(ui);
+                        self.blocked_notice(ui, &mut fx);
                         self.cache_groups(ui, &mut fx);
                         ui.add_space(style::SECTION_GAP);
                         if self.also_on_this_mac(ui, can_act, &mut fx) {
@@ -2150,6 +2242,11 @@ impl App {
                         .map(|d| sim_key(&d.udid))
                         .collect();
                     self.selected.extend(keys);
+                }
+                if fx.open_privacy {
+                    if let Err(e) = open_full_disk_access_settings() {
+                        self.push_activity(false, format!("Open System Settings: {e}"));
+                    }
                 }
                 if fx.rescan_big {
                     self.start_big_scan();
@@ -2456,13 +2553,141 @@ impl App {
             ui.add_space(8.0);
         }
 
-        let empty = self.rows.iter().filter(|r| r.size == 0).count();
+        if !self.sessions.is_empty() {
+            self.sessions_group(ui, fx);
+            ui.add_space(8.0);
+        }
+
+        let blocked = |r: &Row| self.blocked.iter().any(|b| b.path.starts_with(&r.path));
+        let empty = self
+            .rows
+            .iter()
+            .filter(|r| r.size == 0 && !blocked(r))
+            .count();
         if empty > 0 {
             ui.label(style::meta(
                 &t,
                 format!("{empty} more caches tracked and already empty"),
             ));
         }
+    }
+
+    /// Folders old Claude Code sessions left in `/private/tmp`. Never
+    /// preselected: besides checkouts they can hold files made for the user.
+    fn sessions_group(&self, ui: &mut egui::Ui, fx: &mut Effects) {
+        let t = self.tokens;
+        let bytes: u64 = self.sessions.iter().map(|s| s.size).sum();
+        let selected = |s: &ClaudeSession| self.selected.contains(&session_key(&s.path));
+        w::collapsing_group(
+            ui,
+            &t,
+            w::GroupSpec {
+                id: "claude-sessions",
+                title: "Old Claude Code sessions",
+                count: self.sessions.len(),
+                bytes,
+                default_open: self.sessions.iter().any(selected),
+                tint: None,
+            },
+            |ui| {
+                ui.label(style::meta(
+                    &t,
+                    "Working folders nothing has touched for 2 days or more. Ticking one deletes \
+                     every file in it, including any a session made for you. Folders in use or \
+                     holding unpushed Git work are locked. sweepmac can't tell when a quiet chat \
+                     is still open, so close old chats first.",
+                ));
+                ui.add_space(4.0);
+                let free: Vec<&ClaudeSession> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.locked.is_none())
+                    .collect();
+                if !free.is_empty() {
+                    let all = free.iter().all(|s| selected(s));
+                    let label = if all {
+                        "Clear selection".to_string()
+                    } else {
+                        let bytes: u64 = free.iter().map(|s| s.size).sum();
+                        format!("Select {} unlocked ({})", free.len(), human(bytes))
+                    };
+                    if ui.add(style::quiet_button(&t, &label)).clicked() {
+                        for s in free.iter().filter(|s| selected(s) == all) {
+                            fx.toggles.push(session_key(&s.path));
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+                for (n, s) in self.sessions.iter().enumerate() {
+                    if n > 0 {
+                        ui.add_space(style::ROW_GAP);
+                    }
+                    let key = session_key(&s.path);
+                    let locked = s.locked.is_some();
+                    let mut note = format!("unused {} days", s.idle_days);
+                    if s.checkouts > 0 {
+                        note +=
+                            &format!(" · {} Git checkout{}", s.checkouts, w::plural(s.checkouts));
+                    }
+                    let toggled = w::select_row(
+                        ui,
+                        &t,
+                        RowView {
+                            name: &s.label,
+                            note: Some(&note),
+                            size: s.size,
+                            checked: !locked && self.selected.contains(&key),
+                            enabled: !locked,
+                            locked,
+                            lock_note: s.locked.as_deref(),
+                            details: Some(&s.path.to_string_lossy()),
+                            tint: t.caution,
+                        },
+                    );
+                    if toggled && !locked {
+                        fx.toggles.push(key);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Folders macOS won't let sweepmac read. Without this a blocked Trash
+    /// looks empty.
+    fn blocked_notice(&self, ui: &mut egui::Ui, fx: &mut Effects) {
+        if self.blocked.is_empty() {
+            return;
+        }
+        let t = self.tokens;
+        let names: Vec<&str> = self.blocked.iter().map(|b| b.label).collect();
+        style::tinted_group(ui, &t, t.caution, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "macOS won't let sweepmac read: {}",
+                    names.join(", ")
+                ))
+                .size(style::T_BODY)
+                .strong()
+                .color(t.caution),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "So its space is missing from this scan. To include it, turn on sweepmac \
+                     under Full Disk Access, then reopen it.",
+                )
+                .size(style::T_META)
+                .color(t.text_secondary),
+            );
+            ui.add_space(8.0);
+            if ui
+                .add(style::quiet_button(&t, "Open System Settings"))
+                .clicked()
+            {
+                fx.open_privacy = true;
+            }
+        });
+        ui.add_space(8.0);
     }
 
     /// 5. Advanced developer cleanup — collapsed, conditional, caution-tinted.
@@ -3207,6 +3432,21 @@ impl App {
                 ui.label(style::meta(&t, msg));
                 return;
             }
+            if !self.big_blocked.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "macOS won't let sweepmac look in {}. Allow it in System Settings → \
+                         Privacy & Security → Files & Folders, then rescan.",
+                        self.big_blocked.join(", ")
+                    ))
+                    .size(style::T_META)
+                    .color(t.caution),
+                );
+                if self.big_files.is_empty() {
+                    return;
+                }
+                ui.add_space(4.0);
+            }
             if self.big_files.is_empty() {
                 ui.label(style::meta(&t, "No files of 2 GB or more."));
                 return;
@@ -3515,7 +3755,16 @@ impl App {
                     .jobs
                     .iter()
                     .any(|j| matches!(j, Job::BuildDir { .. }));
-                let note = if has_build {
+                let has_sessions = review
+                    .jobs
+                    .iter()
+                    .any(|j| matches!(j, Job::ClaudeSession { .. }));
+                let note = if has_sessions {
+                    "Old Claude Code session folders are deleted permanently with every file in \
+                     them, Git checkouts included. Each one is checked again first, and kept if \
+                     it is in use or holds unpushed Git work. Caches, build folders and \
+                     node_modules in this batch are rebuilt or reinstalled when next needed."
+                } else if has_build {
                     "Build directories are deleted from inside your repositories — your tools \
                      rebuild them on the next build. No source, no commits and no worktrees are \
                      touched by this batch."
