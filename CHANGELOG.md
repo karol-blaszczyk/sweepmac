@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.6 — 2026-12-26
 
 - Clicking the menu bar icon opens the window. The menu moved to right-click.
 - sweepmac no longer makes macOS ask for access to Desktop, Documents and
