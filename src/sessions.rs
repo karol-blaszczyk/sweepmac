@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use crate::{git_cmd, home, in_build_dir, output_with_timeout};
+use crate::{git_cmd, home, in_build_dir, output_with_timeout, would_ask_for_access};
 
 /// A session folder counts as leftover once nothing in it changed for this long.
 pub const CLAUDE_SESSION_IDLE: Duration = Duration::from_secs(2 * 24 * 60 * 60);
@@ -309,6 +309,14 @@ fn loose_tags(common: &Path) -> Vec<String> {
 /// files, or commits and stashes that exist only inside `session`. For a
 /// worktree of a repository outside the session, `Ok` holds that repository.
 fn check_checkout(session: &Path, checkout: &Path) -> Result<Option<PathBuf>, String> {
+    // A worktree's `.git` file names its repository. Git would open that, and
+    // macOS would ask the user about it if it is in Documents.
+    if let (Ok(link), Ok(home)) = (fs::read_to_string(checkout.join(".git")), home()) {
+        let repo = Path::new(link.trim_start_matches("gitdir:").trim());
+        if would_ask_for_access(repo, &home) {
+            return Err("couldn't check a Git checkout".into());
+        }
+    }
     // With a broken `.git`, Git would answer for a repository further up.
     let top = ask_git(checkout, &["rev-parse", "--show-toplevel"])?;
     if fs::canonicalize(top).ok() != fs::canonicalize(checkout).ok() {

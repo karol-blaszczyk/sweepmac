@@ -26,20 +26,13 @@ name = "sweepmac-tray"
 path = "src/bin/tray.rs"
 required-features = ["tray"]
 
-[[bin]]
-name = "sweepmac-iconfile"
-path = "src/bin/iconfile.rs"
-required-features = ["pkg"]
-
 [features]
 # The CLI has zero dependencies. The GUI and menu-bar tray are opt-in via these
 # features so a plain `cargo build` / `cargo install` stays tiny and fast.
-# `pkg` is only used by the packaging script to emit the .icns source PNG.
 gui = ["dep:eframe", "dep:objc2-app-kit", "icons"]
 tray = ["dep:tray-icon", "dep:tao", "dep:objc2-app-kit", "icons"]
-pkg = ["icons"]
-# Internal: PNG decode/encode for the bundled icon assets. Not meant to be
-# enabled on its own — `gui`, `tray` and `pkg` pull it in as needed.
+# Internal: PNG decode for the bundled icon assets. Not meant to be
+# enabled on its own — `gui` and `tray` pull it in as needed.
 icons = ["dep:png"]
 
 [dependencies]

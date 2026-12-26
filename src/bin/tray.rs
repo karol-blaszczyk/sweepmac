@@ -20,7 +20,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use sweepmac::{
     disk_free, find_git_repos, home, human, scan, threshold_warnings, DEFAULT_CLEAN_CATEGORIES,
@@ -51,6 +51,8 @@ struct GitReport {
 }
 
 enum UserEvent {
+    /// The status item itself was clicked (left button).
+    IconClicked,
     Menu(MenuEvent),
     Scanned(ScanReport),
     GitScanned(GitReport),
@@ -81,6 +83,18 @@ fn main() {
     }));
 
     let proxy = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = e
+        {
+            let _ = proxy.send_event(UserEvent::IconClicked);
+        }
+    }));
+
+    let proxy = event_loop.create_proxy();
     let mut tray: Option<Tray> = None;
 
     event_loop.run(move |event, _target, control_flow| {
@@ -94,6 +108,8 @@ fn main() {
                 }
                 spawn_scan(&proxy);
             }
+
+            Event::UserEvent(UserEvent::IconClicked) => open_window(false),
 
             Event::UserEvent(UserEvent::Scanned(r)) => {
                 if let Some(t) = tray.as_mut() {
@@ -249,16 +265,19 @@ fn build_tray() -> Tray {
 
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
+        // A click opens the window; the menu is on the right button.
+        .with_menu_on_left_click(false)
         .with_tooltip("sweepmac — safe cleanup");
     // The designed monochrome alpha mask at @2x for the nominal 18pt slot.
     // `with_icon_as_template` hands tinting to macOS, so the mark tracks light
     // and dark menu bars (and the highlighted state) on its own.
-    let (mask, px) = sweepmac::tray_template_rgba(TEMPLATE_PT * TEMPLATE_SCALE);
-    match Icon::from_rgba(mask, px, px) {
-        Ok(icon) => {
+    let icon = sweepmac::tray_template_rgba(TEMPLATE_PT * TEMPLATE_SCALE)
+        .and_then(|(mask, px)| Icon::from_rgba(mask, px, px).ok());
+    match icon {
+        Some(icon) => {
             builder = builder.with_icon(icon).with_icon_as_template(true);
         }
-        Err(_) => {
+        None => {
             // Text fallback only if the glyph can't be built — never an emoji.
             builder = builder.with_title("sweepmac");
         }

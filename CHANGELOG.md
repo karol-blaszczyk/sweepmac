@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Clicking the menu bar icon opens the window. The menu moved to right-click.
+- sweepmac no longer makes macOS ask for access to Desktop, Documents and
+  Downloads: the `node_modules` search that runs when the window opens, and the
+  repository scan, skip them unless sweepmac has Full Disk Access. Only **Find
+  big files**, which looks in Downloads and Desktop, can still ask.
+- New app and menu bar icons.
+
 ## v0.4.5 — 2026-12-26
 
 - New **Old Claude Code sessions** group (and `-c claude`): the folders Claude

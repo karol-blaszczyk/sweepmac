@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#35D0BA"/><stop offset="1" stop-color="#0B6E8F"/></linearGradient>
+    <linearGradient id="wood" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#D5E6EA"/></linearGradient>
+    <linearGradient id="straw" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFD978"/><stop offset="1" stop-color="#F7A531"/></linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
+  <g transform="translate(556 470) rotate(38)">
+    <rect x="-31" y="-330" width="62" height="400" rx="31" fill="url(#wood)"/>
+    <path d="M-92 108 C-104 190 -150 262 -196 318 Q-204 330 -190 336 Q0 392 190 336 Q204 330 196 318 C150 262 104 190 92 108 Z" fill="url(#straw)"/>
+    <g stroke="#C9761A" stroke-width="15" stroke-linecap="round" fill="none"><path d="M-46 196 Q-62 262 -92 318"/><path d="M0 196 V330"/><path d="M46 196 Q62 262 92 318"/></g>
+    <rect x="-104" y="44" width="208" height="84" rx="34" fill="#0C3F55"/>
+  </g>
+  <g fill="#FFFFFF">
+    <path d="M310 236 Q322 312 398 324 Q322 336 310 412 Q298 336 222 324 Q298 312 310 236 Z"/>
+    <path d="M748 640 Q756 688 804 696 Q756 704 748 752 Q740 704 692 696 Q740 688 748 640 Z"/>
+  </g>
+</svg>

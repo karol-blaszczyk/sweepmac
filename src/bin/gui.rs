@@ -52,11 +52,13 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([560.0, 720.0])
         .with_min_inner_size([460.0, 520.0])
         .with_title("sweepmac");
-    viewport = viewport.with_icon(egui::IconData {
-        rgba: sweepmac::broom_rgba(64, false),
-        width: 64,
-        height: 64,
-    });
+    if let Some((rgba, px)) = sweepmac::app_icon_rgba() {
+        viewport = viewport.with_icon(egui::IconData {
+            rgba,
+            width: px,
+            height: px,
+        });
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -1946,7 +1948,7 @@ fn docker_prune_kinds(d: &DockerInfo) -> Vec<(&'static str, &'static str, u64)> 
 /// the two front-ends read as one product. It is tinted by the text colour at
 /// draw time, which is why the mask is loaded rather than a coloured icon.
 fn load_mark(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let (rgba, px) = sweepmac::tray_template_rgba(54);
+    let (rgba, px) = sweepmac::tray_template_rgba(54)?;
     let size = px as usize;
     // Tinting multiplies, so a black mask would stay black: keep the alpha and
     // make the covered pixels white.

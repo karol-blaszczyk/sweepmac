@@ -796,7 +796,25 @@ const NM_SKIP: &[&str] = &[
     "Applications",
 ];
 
+/// Folders in the home directory that macOS asks the user about when an app
+/// first looks inside.
+const ASK_FIRST_DIRS: &[&str] = &["Desktop", "Documents", "Downloads"];
+
+/// Whether looking at `path` could make macOS ask the user for access. Walks
+/// that nobody asked for by name must skip these: a cleanup tool popping up
+/// "would like to access your Documents folder" is worse than a missed folder.
+/// With Full Disk Access (which the Trash needs too) nothing is ever asked.
+fn would_ask_for_access(path: &Path, home: &Path) -> bool {
+    ASK_FIRST_DIRS
+        .iter()
+        .any(|d| path.starts_with(home.join(d)))
+        && fs::read_dir(home.join(".Trash")).is_err()
+}
+
 /// Recursively find `node_modules` directories under `root`, with sizes.
+///
+/// Leaves out Desktop, Documents and Downloads unless sweepmac has Full Disk
+/// Access: see [`would_ask_for_access`].
 ///
 /// Does not descend into a `node_modules` once found (so nested deps are
 /// counted once, in their parent's total), skips symlinks, and skips dotdirs
@@ -857,7 +875,14 @@ fn walk_node_modules(
         if name.starts_with('.') && name != ".next" {
             continue;
         }
-        walk_node_modules(&entry.path(), home, out, on_dir, on_found);
+        let child = entry.path();
+        if home
+            .as_ref()
+            .is_some_and(|h| would_ask_for_access(&child, h))
+        {
+            continue;
+        }
+        walk_node_modules(&child, home, out, on_dir, on_found);
     }
 }
 
@@ -1139,7 +1164,14 @@ fn walk_git_repos(
         if name.starts_with('.') && !GIT_DOT_ALLOW.iter().any(|s| *s == name) {
             continue;
         }
-        walk_git_repos(&entry.path(), home, seen, out, on_dir);
+        let child = entry.path();
+        if home
+            .as_ref()
+            .is_some_and(|h| would_ask_for_access(&child, h))
+        {
+            continue;
+        }
+        walk_git_repos(&child, home, seen, out, on_dir);
     }
 }
 
@@ -4193,173 +4225,20 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 /// The menu-bar template mask at the requested pixel size, as straight-alpha
-/// RGBA. Falls back to the procedural [`broom_rgba`] glyph if the bundled asset
-/// can't be decoded, so the status item is never left without a mark.
+/// RGBA. `None` for a size there is no asset for.
 #[cfg(feature = "icons")]
-pub fn tray_template_rgba(px: u32) -> (Vec<u8>, u32) {
-    if let Some((_, bytes)) = TRAY_TEMPLATE_PNGS.iter().find(|(size, _)| *size == px) {
-        if let Some((rgba, w, h)) = decode_png_rgba(bytes) {
-            if w == h {
-                return (rgba, w);
-            }
-        }
-    }
-    (broom_rgba(px, true), px)
+pub fn tray_template_rgba(px: u32) -> Option<(Vec<u8>, u32)> {
+    let (_, bytes) = TRAY_TEMPLATE_PNGS.iter().find(|(size, _)| *size == px)?;
+    decode_png_rgba(bytes).map(|(rgba, w, _)| (rgba, w))
+}
+
+/// The app icon for the window and the Dock, as `(rgba, pixels)`.
+#[cfg(feature = "icons")]
+pub fn app_icon_rgba() -> Option<(Vec<u8>, u32)> {
+    decode_png_rgba(include_bytes!("../assets/app/icon-256.png")).map(|(rgba, w, _)| (rgba, w))
 }
 
 // --- Icon generation -----------------------------------------------------
-
-/// Render a broom icon as straight-alpha RGBA, `size`×`size`.
-///
-/// `template = true` → a flat white glyph on transparent (the fallback macOS
-/// menu-bar template image; the system tints it to match the bar).
-/// `template = false` → the colour app/window icon: a graphite-navy rounded
-/// tile, pale birch handle, teal brush head and one white sparkle. No
-/// typography, no gradients.
-pub fn broom_rgba(size: u32, template: bool) -> Vec<u8> {
-    let n = size as usize;
-    let mut buf = vec![0u8; n * n * 4];
-    const SS: usize = 3; // supersampling for smooth edges
-
-    // App-icon palette.
-    const TILE: (u32, u32, u32) = (0x1E, 0x25, 0x33); // graphite navy
-    const HANDLE: (u32, u32, u32) = (0xE8, 0xD9, 0xBE); // pale birch
-    const HEAD: (u32, u32, u32) = (0x3F, 0xC1, 0xA9); // teal
-    const SPARKLE: (u32, u32, u32) = (0xFF, 0xFF, 0xFF);
-
-    for y in 0..n {
-        for x in 0..n {
-            let (mut cr, mut cg, mut cb, mut cov) = (0u32, 0u32, 0u32, 0u32);
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let fx = (x as f32 + (sx as f32 + 0.5) / SS as f32) / n as f32;
-                    let fy = (y as f32 + (sy as f32 + 0.5) / SS as f32) / n as f32;
-                    let part = broom_part(fx, fy);
-                    let color = match (template, part) {
-                        // Template: one flat mask, whatever the part.
-                        (true, Some(_)) => Some(SPARKLE),
-                        (true, None) => None,
-                        (false, Some(Part::Handle)) => Some(HANDLE),
-                        (false, Some(Part::Head)) => Some(HEAD),
-                        (false, Some(Part::Sparkle)) => Some(SPARKLE),
-                        (false, None) if in_tile(fx, fy) => Some(TILE),
-                        (false, None) => None,
-                    };
-                    if let Some((r, g, b)) = color {
-                        cr += r;
-                        cg += g;
-                        cb += b;
-                        cov += 1;
-                    }
-                }
-            }
-            let total = (SS * SS) as u32;
-            let idx = (y * n + x) * 4;
-            if let (Some(r), Some(g), Some(b)) = (
-                cr.checked_div(cov),
-                cg.checked_div(cov),
-                cb.checked_div(cov),
-            ) {
-                buf[idx] = r as u8;
-                buf[idx + 1] = g as u8;
-                buf[idx + 2] = b as u8;
-                buf[idx + 3] = (cov * 255 / total) as u8;
-            }
-        }
-    }
-    buf
-}
-
-/// Rounded-square app tile.
-fn in_tile(x: f32, y: f32) -> bool {
-    let inset = 0.05;
-    let r = 0.22;
-    let lo = inset + r;
-    let hi = 1.0 - inset - r;
-    let qx = x - x.clamp(lo, hi);
-    let qy = y - y.clamp(lo, hi);
-    (qx * qx + qy * qy).sqrt() <= r
-}
-
-/// Which part of the mark a point falls in — lets the colour icon paint the
-/// handle, head and sparkle separately while the template stays a flat mask.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Handle,
-    Head,
-    Sparkle,
-}
-
-/// Broom glyph: a diagonal sweep — thick handle running lower-left to
-/// upper-right, a wide brush head, and a four-point sparkle in the upper-right.
-///
-/// Tuned to stay legible as one connected mark at 16–18 px: the handle is
-/// deliberately heavy (no hairlines), the head is a solid wedge, and bristle
-/// notches only appear in the lower third where there is room for them. The
-/// sparkle is detached by design — at 18 px it reads as a deliberate accent
-/// rather than a broken-off fragment.
-fn broom_part(x: f32, y: f32) -> Option<Part> {
-    // Sparkle: a compact four-point star, upper-right.
-    if in_sparkle(x, y, 0.80, 0.20, 0.13) {
-        return Some(Part::Sparkle);
-    }
-
-    // Brush head: a solid wedge at the lower-left end of the handle.
-    let tl = (0.10, 0.60);
-    let tr = (0.42, 0.50);
-    let br = (0.50, 0.86);
-    let bl = (0.16, 0.92);
-    let head = in_tri(x, y, tl.0, tl.1, tr.0, tr.1, br.0, br.1)
-        || in_tri(x, y, tl.0, tl.1, br.0, br.1, bl.0, bl.1);
-    // Two wide notches hint at bristles without adding fragile detail. A notch
-    // cuts all the way out (the handle must not show through the gap).
-    if head {
-        let notched = y > 0.76 && (x * 12.0).floor() as i32 % 3 == 0;
-        return (!notched).then_some(Part::Head);
-    }
-
-    // Handle: lower-left → upper-right diagonal, thick enough to survive
-    // downsampling to 16 px.
-    if seg_dist(x, y, 0.30, 0.74, 0.66, 0.24) <= 0.072 {
-        return Some(Part::Handle);
-    }
-    None
-}
-
-/// A four-point sparkle centred on `(cx, cy)` with arm length `r`: two crossed
-/// tapered spikes, which stay readable at menu-bar size.
-fn in_sparkle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> bool {
-    let dx = (x - cx) / r;
-    let dy = (y - cy) / r;
-    // |dx|^p + |dy|^p <= 1 with p < 1 gives a concave four-point star.
-    let p = 0.62_f32;
-    dx.abs().powf(p) + dy.abs().powf(p) <= 1.0
-}
-
-fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let (dx, dy) = (bx - ax, by - ay);
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 0.0 {
-        (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (cx, cy) = (ax + t * dx, ay + t * dy);
-    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn in_tri(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
-    let sign = |x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32| {
-        (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3)
-    };
-    let d1 = sign(px, py, ax, ay, bx, by);
-    let d2 = sign(px, py, bx, by, cx, cy);
-    let d3 = sign(px, py, cx, cy, ax, ay);
-    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(neg && pos)
-}
 
 #[cfg(test)]
 mod tests {
@@ -4661,30 +4540,6 @@ mod tests {
         assert_eq!(progress_label("Cleaning", 2, 8, "X"), "Cleaning 3 of 8 · X");
     }
 
-    // --- tray/app glyph --------------------------------------------------
-
-    #[test]
-    fn broom_glyph_is_a_dense_readable_mark() {
-        // At menu-bar size the template must have real coverage (not hairlines)
-        // but still leave breathing room — a fully-filled square would read as
-        // a block, an almost-empty one as noise.
-        for size in [18u32, 36] {
-            let buf = broom_rgba(size, true);
-            assert_eq!(buf.len() as u32, size * size * 4);
-            let px = (size * size) as f32;
-            let opaque = buf.chunks(4).filter(|p| p[3] > 128).count() as f32;
-            let frac = opaque / px;
-            assert!(
-                (0.12..0.55).contains(&frac),
-                "template coverage at {size}px was {frac:.3}"
-            );
-            // Template images must be pure white + alpha so macOS can tint them.
-            for p in buf.chunks(4).filter(|p| p[3] > 0) {
-                assert_eq!((p[0], p[1], p[2]), (255, 255, 255));
-            }
-        }
-    }
-
     #[test]
     fn rmi_refs_untag_multi_tagged_images_by_name() {
         let multi = DockerImage {
@@ -4722,7 +4577,7 @@ mod tests {
     #[test]
     fn tray_template_assets_decode_at_every_scale() {
         for px in [18u32, 36, 54] {
-            let (rgba, w) = tray_template_rgba(px);
+            let (rgba, w) = tray_template_rgba(px).unwrap();
             assert_eq!(w, px, "asset for {px}px reported the wrong width");
             assert_eq!(rgba.len() as u32, px * px * 4);
             let opaque = rgba.chunks(4).filter(|p| p[3] > 128).count() as f32;
@@ -5090,12 +4945,14 @@ mod tests {
             .contains("own checkout"));
     }
 
+    #[cfg(feature = "icons")]
     #[test]
-    fn app_icon_tile_is_opaque_in_the_centre() {
-        let size = 64u32;
-        let buf = broom_rgba(size, false);
-        let mid = ((size / 2 * size + size / 2) * 4) as usize;
-        assert_eq!(buf[mid + 3], 255, "tile centre must be opaque");
+    fn app_icon_decodes_with_an_opaque_centre_and_clear_corners() {
+        let (rgba, px) = app_icon_rgba().unwrap();
+        let alpha = |x: u32, y: u32| rgba[((y * px + x) * 4 + 3) as usize];
+        assert_eq!(rgba.len() as u32, px * px * 4);
+        assert_eq!(alpha(px / 2, px / 2), 255);
+        assert_eq!(alpha(0, 0), 0);
     }
 
     // --- beyond the catalogue ---
@@ -5119,6 +4976,33 @@ mod tests {
         for c in OPT_IN_SCAN_CATEGORIES {
             assert!(DISCOVERY_CATEGORIES.contains(c));
         }
+    }
+
+    #[test]
+    fn walks_skip_folders_macos_would_ask_about() {
+        let home = scratch_dir("ask_first");
+        for d in ["Documents", "Downloads", "Desktop", "Repositories"] {
+            fs::create_dir_all(home.join(d).join("app/node_modules")).unwrap();
+        }
+        let found = || {
+            let mut entered = Vec::new();
+            let mut out = Vec::new();
+            walk_node_modules(
+                &home,
+                &Some(home.clone()),
+                &mut out,
+                &mut |d| entered.push(d.to_path_buf()),
+                &mut |_| {},
+            );
+            (out.len(), entered)
+        };
+        let (n, entered) = found();
+        assert_eq!(n, 1);
+        assert!(!entered.contains(&home.join("Documents")), "{entered:?}");
+        // A readable Trash means Full Disk Access: nothing would be asked.
+        fs::create_dir_all(home.join(".Trash")).unwrap();
+        assert_eq!(found().0, 4);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

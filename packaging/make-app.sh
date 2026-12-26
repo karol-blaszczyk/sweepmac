@@ -20,10 +20,10 @@ cd "$ROOT"
 
 APP="dist/sweepmac.app"
 ICONSET="dist/sweepmac.iconset"
-BASE_PNG="dist/icon-1024.png"
+BASE_PNG="assets/app/icon-1024.png"
 
-echo "==> building release binaries (gui tray pkg)"
-cargo build --release --features "gui tray pkg"
+echo "==> building release binaries (gui tray)"
+cargo build --release --features "gui tray"
 
 echo "==> assembling $APP"
 rm -rf dist
@@ -37,7 +37,6 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
     -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist" >/dev/null
 
 echo "==> generating icon"
-target/release/sweepmac-iconfile "$BASE_PNG" 1024
 # Standard iconset sizes (1x and 2x).
 for s in 16 32 128 256 512; do
     sips -z "$s" "$s" "$BASE_PNG" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null

@@ -14,13 +14,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build all binaries
-        run: cargo build --release --features "gui tray pkg"
+        run: cargo build --release --features "gui tray"
       - name: Tests
-        run: cargo test --features "gui tray pkg"
+        run: cargo test --features "gui tray"
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --features "gui tray pkg" -- -D warnings
+        run: cargo clippy --features "gui tray" -- -D warnings
 
   cask:
     runs-on: macos-15

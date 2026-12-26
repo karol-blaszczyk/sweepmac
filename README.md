@@ -100,7 +100,8 @@ sweepmac-tray
 
 Adds a monochrome broom glyph to the macOS menu bar — a proper template image,
 so macOS tints it for light and dark menu bars automatically
-([assets/tray](assets/tray)). Its dropdown is deliberately small:
+([assets/tray](assets/tray)). **Click it to open the window**, or to bring it to
+the front when it is already open. A right-click shows a small menu:
 
 - `{amount} safely reclaimable` and `{free} free of {total}` — status only.
 - **Scan now** — measures; never deletes.
@@ -395,6 +396,7 @@ src/main.rs       CLI (Rust std only, zero dependencies)
 src/bin/gui.rs    window: state, workers, sections, review/danger dialogs
 src/bin/ui/       presentation only — style.rs (design tokens), widgets.rs
 src/bin/tray.rs   menu-bar front-end
+assets/app/       app icon (SVG master + PNGs)
 assets/tray/      menu-bar template glyph (SVG master + 1x/2x/3x PNG masks)
 ```
 
