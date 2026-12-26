@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.5 — 2026-12-26
 
 - New **Old Claude Code sessions** group (and `-c claude`): the folders Claude
   Code sessions leave in `/private/tmp/claude-<uid>`, once nothing in them has
